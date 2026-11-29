@@ -40,4 +40,17 @@ def reply(message):
     bot.reply_to(message, "Գրիր /help՝ հրամանները տեսնելու համար։")
 
 print("GPT Trader AI started")
-bot.infinity_polling()
+
+# Ստուգում ենք Telegram webhook-ը
+try:
+    info = bot.get_webhook_info()
+    print("Webhook URL:", info.url or "Not configured")
+except Exception as e:
+    print("Webhook check error:", str(e))
+
+# Սկսում ենք polling-ը
+bot.infinity_polling(
+    skip_pending=True,
+    timeout=30,
+    long_polling_timeout=25
+)
