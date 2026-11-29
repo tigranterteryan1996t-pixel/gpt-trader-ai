@@ -1,2 +1,5 @@
 pyTelegramBotAPI
 requests
+openai
+pandas
+ta
