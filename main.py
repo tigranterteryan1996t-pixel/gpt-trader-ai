@@ -1,4 +1,4 @@
-
+ 
 import os
 import time
 import json
@@ -15,7 +15,7 @@ import websocket
 
 
 # ==========================================
-# GPT TRADER AI PRO
+# GPT TRADER AI PRO - DEMO V3
 # ==========================================
 
 TOKEN = os.getenv("BOT_TOKEN")
@@ -34,6 +34,7 @@ EXPIRY_SECONDS = 60
 SIGNAL_COOLDOWN = 60
 MIN_SCORE = 4
 TIE_THRESHOLD = 0.00001
+MAX_TICK_AGE = 15
 
 logging.basicConfig(
     level=logging.INFO,
@@ -49,6 +50,7 @@ ticks = deque(maxlen=3000)
 telegram_chat_id = None
 auto_enabled = False
 last_signal_time = 0
+last_signal_candle = None
 
 
 # ==========================================
@@ -56,12 +58,14 @@ last_signal_time = 0
 # ==========================================
 
 def db_connect():
-    conn = sqlite3.connect(DB_PATH, timeout=20)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def init_database():
+    global auto_enabled
+
     with db_lock:
         conn = db_connect()
 
@@ -75,7 +79,9 @@ def init_database():
                 score INTEGER NOT NULL,
                 status TEXT DEFAULT 'PENDING',
                 exit_price REAL,
-                result_time REAL
+                result_time REAL,
+                sl REAL,
+                tp REAL
             )
         """)
 
@@ -86,38 +92,66 @@ def init_database():
             )
         """)
 
+        columns = {
+            row["name"]
+            for row in conn.execute(
+                "PRAGMA table_info(signals)"
+            ).fetchall()
+        }
+
+        if "sl" not in columns:
+            conn.execute("ALTER TABLE signals ADD COLUMN sl REAL")
+
+        if "tp" not in columns:
+            conn.execute("ALTER TABLE signals ADD COLUMN tp REAL")
+
+        rows = conn.execute(
+            "SELECT key, value FROM settings"
+        ).fetchall()
+
+        settings = {
+            row["key"]: row["value"]
+            for row in rows
+        }
+
         conn.commit()
-
-        row = conn.execute(
-            "SELECT value FROM settings WHERE key='chat_id'"
-        ).fetchone()
-
         conn.close()
-        return int(row["value"]) if row else None
+
+    # Always start with automatic signals disabled after restart.
+    # This avoids unexpectedly resuming signal notifications.
+    auto_enabled = False
+    save_setting("auto_enabled", 0)
+
+    chat_id = settings.get("chat_id")
+    return int(chat_id) if chat_id else None
 
 
-def save_chat_id(chat_id):
+def save_setting(key, value):
     with db_lock:
         conn = db_connect()
         conn.execute("""
             INSERT OR REPLACE INTO settings (key, value)
-            VALUES ('chat_id', ?)
-        """, (str(chat_id),))
+            VALUES (?, ?)
+        """, (key, str(value)))
         conn.commit()
         conn.close()
 
 
-def save_signal(direction, entry, score):
+def save_signal(direction, entry, score, sl, tp):
     created = time.time()
     deadline = created + EXPIRY_SECONDS
 
     with db_lock:
         conn = db_connect()
+
         cur = conn.execute("""
             INSERT INTO signals
-            (created_at, direction, entry, deadline, score)
-            VALUES (?, ?, ?, ?, ?)
-        """, (created, direction, entry, deadline, score))
+            (created_at, direction, entry, deadline, score, sl, tp)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (
+            created, direction, entry,
+            deadline, score, sl, tp
+        ))
 
         signal_id = cur.lastrowid
         conn.commit()
@@ -139,14 +173,16 @@ def get_pending_signals():
     return [dict(row) for row in rows]
 
 
-def finish_signal(signal_id, status, exit_price=None):
+def finish_signal(signal_id, status, exit_price):
     with db_lock:
         conn = db_connect()
         conn.execute("""
             UPDATE signals
             SET status=?, exit_price=?, result_time=?
             WHERE id=? AND status='PENDING'
-        """, (status, exit_price, time.time(), signal_id))
+        """, (
+            status, exit_price, time.time(), signal_id
+        ))
         conn.commit()
         conn.close()
 
@@ -165,8 +201,7 @@ def get_statistics():
         "WIN": 0,
         "LOSS": 0,
         "TIE": 0,
-        "PENDING": 0,
-        "NO_DATA": 0
+        "PENDING": 0
     }
 
     for row in rows:
@@ -191,16 +226,23 @@ def get_recent_history(limit=10):
 
 
 # ==========================================
-# MARKET DATA
+# MARKET DATA - CLOSED CANDLES
 # ==========================================
 
 def get_data(interval):
+    interval_seconds = {
+        "1min": 60,
+        "5min": 300,
+        "15min": 900
+    }[interval]
+
     url = "https://api.twelvedata.com/time_series"
 
     params = {
         "symbol": SYMBOL,
         "interval": interval,
-        "outputsize": 150,
+        "outputsize": 200,
+        "timezone": "UTC",
         "apikey": API_KEY
     }
 
@@ -219,17 +261,45 @@ def get_data(interval):
         )
 
     df = pd.DataFrame(data["values"])
-    df = df.iloc[::-1].reset_index(drop=True)
+
+    df["datetime"] = pd.to_datetime(
+        df["datetime"],
+        utc=True,
+        errors="coerce"
+    )
 
     for col in ["open", "high", "low", "close"]:
         df[col] = pd.to_numeric(
-            df[col], errors="coerce"
+            df[col],
+            errors="coerce"
         )
 
-    df = df.dropna().reset_index(drop=True)
+    df = df.dropna().sort_values("datetime")
+    df = df.reset_index(drop=True)
+
+    # Exclude the currently forming candle.
+    now = pd.Timestamp.now(tz="UTC")
+
+    df["candle_close_time"] = (
+        df["datetime"]
+        + pd.to_timedelta(interval_seconds, unit="s")
+    )
+
+    df = df[df["candle_close_time"] <= now]
+    df = df.reset_index(drop=True)
 
     if len(df) < 60:
-        raise ValueError("Not enough candle data")
+        raise ValueError(
+            f"Not enough closed candles for {interval}"
+        )
+
+    last_close = df.iloc[-1]["candle_close_time"]
+    age = (now - last_close).total_seconds()
+
+    if age > interval_seconds * 2:
+        raise ValueError(
+            f"Stale {interval} candle data: {age:.0f}s"
+        )
 
     return df
 
@@ -260,19 +330,18 @@ def calculate_indicators(df):
     loss = -delta.clip(upper=0)
 
     avg_gain = gain.ewm(
-        alpha=1/14,
+        alpha=1 / 14,
         adjust=False,
         min_periods=14
     ).mean()
 
     avg_loss = loss.ewm(
-        alpha=1/14,
+        alpha=1 / 14,
         adjust=False,
         min_periods=14
     ).mean()
 
     rs = avg_gain / avg_loss.replace(0, 1e-10)
-
     df["rsi"] = 100 - (100 / (1 + rs))
 
     ema12 = close.ewm(
@@ -298,14 +367,15 @@ def calculate_indicators(df):
     ], axis=1).max(axis=1)
 
     df["atr"] = tr.ewm(
-        alpha=1/14, adjust=False
+        alpha=1 / 14,
+        adjust=False
     ).mean()
 
     return df
 
 
 # ==========================================
-# SMART MARKET ANALYSIS
+# MARKET ANALYSIS
 # ==========================================
 
 def analyze_market():
@@ -336,8 +406,11 @@ def analyze_market():
         float(fifteen["ema50"])
     ]
 
-    if not all(pd.notna(v) for v in values):
+    if not all(pd.notna(value) for value in values):
         raise ValueError("Invalid indicator values")
+
+    if atr <= 0:
+        raise ValueError("Invalid ATR")
 
     buy_checks = [
         five["ema20"] > five["ema50"],
@@ -377,29 +450,30 @@ def analyze_market():
         decision = "SELL"
         score = sell_score
 
-    sl = None
-    tp = None
-
-    if decision == "BUY":
-        sl = price - 1.5 * atr
-        tp = price + 2.0 * atr
-
-    elif decision == "SELL":
-        sl = price + 1.5 * atr
-        tp = price - 2.0 * atr
-
     return {
         "decision": decision,
-        "score": score,
-        "confidence": score * 20,
+        "score": int(score),
+        "confidence": int(score * 20),
         "price": price,
         "rsi": rsi,
         "atr": atr,
-        "sl": sl,
-        "tp": tp,
-        "buy_score": buy_score,
-        "sell_score": sell_score
+        "buy_score": int(buy_score),
+        "sell_score": int(sell_score),
+        "candle_time": str(one["datetime"])
     }
+
+
+def calculate_levels(direction, entry, atr):
+    if direction == "BUY":
+        sl = entry - 1.5 * atr
+        tp = entry + 2.0 * atr
+    elif direction == "SELL":
+        sl = entry + 1.5 * atr
+        tp = entry - 2.0 * atr
+    else:
+        return None, None
+
+    return sl, tp
 
 
 # ==========================================
@@ -426,6 +500,10 @@ def on_ws_message(ws, message):
             and event.get("symbol") == SYMBOL
         ):
             price = float(event["price"])
+
+            if price <= 0:
+                return
+
             now = time.time()
 
             with data_lock:
@@ -450,7 +528,11 @@ def on_ws_error(ws, error):
 
 
 def on_ws_close(ws, code, message):
-    logging.warning("WebSocket closed: %s %s", code, message)
+    logging.warning(
+        "WebSocket closed: %s %s",
+        code,
+        message
+    )
 
 
 def websocket_worker():
@@ -482,7 +564,7 @@ def websocket_worker():
 
 
 # ==========================================
-# SIGNAL RESULT WORKER
+# SIGNAL RESULTS
 # ==========================================
 
 def check_pending_results():
@@ -492,36 +574,45 @@ def check_pending_results():
     if current is None:
         return
 
+    if time.time() - current["time"] > MAX_TICK_AGE:
+        return
+
     for item in get_pending_signals():
-        if current["time"] < item["deadline"]:
+        price = current["price"]
+        direction = item["direction"]
+
+        result = None
+
+        # Check stop loss and take profit.
+        if direction == "BUY":
+            if item["sl"] is not None and price <= item["sl"]:
+                result = "LOSS"
+            elif item["tp"] is not None and price >= item["tp"]:
+                result = "WIN"
+
+        elif direction == "SELL":
+            if item["sl"] is not None and price >= item["sl"]:
+                result = "LOSS"
+            elif item["tp"] is not None and price <= item["tp"]:
+                result = "WIN"
+
+        # If neither level was reached, check expiry.
+        if result is None and time.time() >= item["deadline"]:
+            difference = price - item["entry"]
+
+            if abs(difference) <= TIE_THRESHOLD:
+                result = "TIE"
+            elif direction == "BUY" and difference > 0:
+                result = "WIN"
+            elif direction == "SELL" and difference < 0:
+                result = "WIN"
+            else:
+                result = "LOSS"
+
+        if result is None:
             continue
 
-        difference = current["price"] - item["entry"]
-
-        if abs(difference) <= TIE_THRESHOLD:
-            result = "TIE"
-
-        elif (
-            item["direction"] == "BUY"
-            and difference > 0
-        ):
-            result = "WIN"
-
-        elif (
-            item["direction"] == "SELL"
-            and difference < 0
-        ):
-            result = "WIN"
-
-        else:
-            result = "LOSS"
-
-        finish_signal(
-            item["id"],
-            result,
-            current["price"]
-        )
-
+        finish_signal(item["id"], result, price)
         stats = get_statistics()
 
         if telegram_chat_id:
@@ -529,14 +620,15 @@ def check_pending_results():
                 bot.send_message(
                     telegram_chat_id,
                     "📊 GPT TRADER PRO — ԱՐԴՅՈՒՆՔ\n\n"
-                    f"Ուղղություն՝ {item['direction']}\n"
+                    f"Ուղղություն՝ {direction}\n"
                     f"Մուտք՝ {item['entry']:.5f}\n"
-                    f"Ելք՝ {current['price']:.5f}\n"
+                    f"Ելք՝ {price:.5f}\n"
                     f"Գնահատական՝ {item['score'] * 20}/100\n"
                     f"Արդյունք՝ {result}\n\n"
                     f"WIN՝ {stats['WIN']} | "
                     f"LOSS՝ {stats['LOSS']} | "
-                    f"TIE՝ {stats['TIE']}"
+                    f"TIE՝ {stats['TIE']}\n\n"
+                    "⚠️ Demo արդյունք։"
                 )
             except Exception:
                 logging.exception("Result message error")
@@ -548,9 +640,10 @@ def check_pending_results():
 
 def automatic_signal_worker():
     global last_signal_time
+    global last_signal_candle
 
     while True:
-        time.sleep(1)
+        time.sleep(2)
 
         try:
             check_pending_results()
@@ -569,25 +662,40 @@ def automatic_signal_worker():
             if current is None:
                 continue
 
-            # Մի օգտագործել հին գին
-            if now - current["time"] > 15:
+            if now - current["time"] > MAX_TICK_AGE:
                 continue
-
-            last_signal_time = now
 
             result = analyze_market()
 
             if result["decision"] == "WAIT":
                 continue
 
+            candle_key = result["candle_time"]
+
+            # One signal per closed 1-minute candle.
+            if candle_key == last_signal_candle:
+                continue
+
             direction = result["decision"]
             entry = current["price"]
 
-            signal_id, deadline = save_signal(
+            # Calculate SL/TP from the actual demo entry price.
+            sl, tp = calculate_levels(
                 direction,
                 entry,
-                result["score"]
+                result["atr"]
             )
+
+            save_signal(
+                direction,
+                entry,
+                result["score"],
+                sl,
+                tp
+            )
+
+            last_signal_time = now
+            last_signal_candle = candle_key
 
             bot.send_message(
                 telegram_chat_id,
@@ -598,9 +706,10 @@ def automatic_signal_worker():
                 f"Գնահատական՝ {result['confidence']}/100\n"
                 f"RSI՝ {result['rsi']:.2f}\n"
                 f"Հաստատում՝ {result['score']}/5\n"
-                f"Stop Loss՝ {result['sl']:.5f}\n"
-                f"Take Profit՝ {result['tp']:.5f}\n"
-                f"Տևողություն՝ {EXPIRY_SECONDS} վայրկյան\n\n"
+                f"Stop Loss՝ {sl:.5f}\n"
+                f"Take Profit՝ {tp:.5f}\n"
+                f"Ժամկետ՝ {EXPIRY_SECONDS} վայրկյան\n\n"
+                "Գնահատականը շահելու հավանականություն չէ։\n"
                 "⚠️ Միայն Demo փորձարկում։"
             )
 
@@ -617,14 +726,16 @@ def start(message):
     global telegram_chat_id
 
     telegram_chat_id = message.chat.id
-    save_chat_id(telegram_chat_id)
+    save_setting("chat_id", telegram_chat_id)
+
+    mode = "Միացված ▶️" if auto_enabled else "Անջատված ⏸️"
 
     bot.reply_to(
         message,
         "🤖 Բարի գալուստ GPT Trader AI PRO!\n\n"
         "Շուկա՝ EUR/USD\n"
         "Ռեժիմ՝ Demo\n"
-        "Ավտոմատ ազդանշաններ՝ անջատված\n\n"
+        f"Ավտոմատ ազդանշաններ՝ {mode}\n\n"
         "/price - Ուղիղ գին\n"
         "/signal - Խելացի վերլուծություն\n"
         "/status - Կարգավիճակ\n"
@@ -640,6 +751,7 @@ def pause_command(message):
     global auto_enabled
 
     auto_enabled = False
+    save_setting("auto_enabled", 0)
 
     bot.reply_to(
         message,
@@ -652,10 +764,13 @@ def resume_command(message):
     global auto_enabled
 
     auto_enabled = True
+    save_setting("auto_enabled", 1)
 
     bot.reply_to(
         message,
         "▶️ GPT Trader AI PRO Demo-ն միացված է։\n"
+        "Ազդանշանները կուղարկվեն միայն պայմանների "
+        "համընկնելու դեպքում։\n"
         "⚠️ Շահույթի երաշխիք չկա։"
     )
 
@@ -670,6 +785,13 @@ def price_command(message):
         return
 
     age = time.time() - current["time"]
+
+    if age > MAX_TICK_AGE:
+        bot.reply_to(
+            message,
+            "⚠️ Գնային տվյալը հին է։ Սպասում եմ թարմացման։"
+        )
+        return
 
     bot.reply_to(
         message,
@@ -687,22 +809,31 @@ def signal_command(message):
             "📊 GPT TRADER AI PRO\n\n"
             "Շուկա՝ EUR/USD\n"
             f"Որոշում՝ {result['decision']}\n"
-            f"Գին՝ {result['price']:.5f}\n"
+            f"Վերջին փակված մոմի գին՝ {result['price']:.5f}\n"
             f"RSI՝ {result['rsi']:.2f}\n"
-            f"Գնահատական՝ {result['confidence']}/100\n"
+            f"Տեխնիկական գնահատական՝ {result['confidence']}/100\n"
             f"BUY հաստատում՝ {result['buy_score']}/5\n"
             f"SELL հաստատում՝ {result['sell_score']}/5\n"
         )
 
         if result["decision"] != "WAIT":
+            sl, tp = calculate_levels(
+                result["decision"],
+                result["price"],
+                result["atr"]
+            )
+
             reply += (
-                f"Stop Loss՝ {result['sl']:.5f}\n"
-                f"Take Profit՝ {result['tp']:.5f}\n"
+                f"Հաշվարկային Stop Loss՝ {sl:.5f}\n"
+                f"Հաշվարկային Take Profit՝ {tp:.5f}\n"
             )
         else:
             reply += "Հստակ ազդանշան չկա։ Սպասում ենք։"
 
-        reply += "\n⚠️ Demo վերլուծություն է։"
+        reply += (
+            "\nԳնահատականը շահելու հավանականություն չէ։"
+            "\n⚠️ Demo վերլուծություն է։"
+        )
 
         bot.reply_to(message, reply)
 
@@ -710,7 +841,8 @@ def signal_command(message):
         logging.exception("Signal analysis error")
         bot.reply_to(
             message,
-            "Վերլուծությունը չհաջողվեց։ Փորձիր ավելի ուշ։"
+            "Վերլուծությունը չհաջողվեց։ "
+            "Ստուգիր տվյալների հասանելիությունը և փորձիր ավելի ուշ։"
         )
 
 
@@ -719,10 +851,12 @@ def status_command(message):
     with data_lock:
         current = latest_tick
 
-    price_text = (
-        f"{current['price']:.5f}"
-        if current else "Տվյալ չկա"
-    )
+    price_text = "Տվյալ չկա"
+    age_text = "—"
+
+    if current:
+        price_text = f"{current['price']:.5f}"
+        age_text = f"{time.time() - current['time']:.1f} վրկ."
 
     mode = "Միացված ▶️" if auto_enabled else "Անջատված ⏸️"
 
@@ -732,7 +866,8 @@ def status_command(message):
         "Շուկա՝ EUR/USD\n"
         "Ռեժիմ՝ Demo\n"
         f"Ավտոմատ ազդանշաններ՝ {mode}\n"
-        f"Վերջին գին՝ {price_text}"
+        f"Վերջին գին՝ {price_text}\n"
+        f"Տվյալի տարիքը՝ {age_text}"
     )
 
 
@@ -759,9 +894,9 @@ def stats_command(message):
         f"TIE՝ {stats['TIE']}\n"
         f"Ընդհանուր ավարտված՝ {total}\n"
         f"Սպասվող՝ {stats['PENDING']}\n"
-        f"Չստուգված՝ {stats['NO_DATA']}\n"
         f"WIN տոկոս՝ {accuracy:.1f}%\n"
-        "Հաշվարկ՝ WIN / (WIN + LOSS)"
+        "Հաշվարկ՝ WIN / (WIN + LOSS)\n"
+        "⚠️ Demo արդյունքներ են։"
     )
 
 
@@ -770,15 +905,25 @@ def history_command(message):
     rows = get_recent_history()
 
     if not rows:
-        bot.reply_to(message, "Դեռ ազդանշանների պատմություն չկա։")
+        bot.reply_to(
+            message,
+            "Դեռ ազդանշանների պատմություն չկա։"
+        )
         return
 
     lines = ["📜 Վերջին ազդանշանները\n"]
 
     for row in rows:
+        exit_text = (
+            f"{row['exit_price']:.5f}"
+            if row["exit_price"] is not None
+            else "—"
+        )
+
         lines.append(
-            f"{row['direction']} | "
-            f"{row['status']} | "
+            f"{row['direction']} | {row['status']} | "
+            f"Մուտք՝ {row['entry']:.5f} | "
+            f"Ելք՝ {exit_text} | "
             f"Գնահատական՝ {row['score'] * 20}/100"
         )
 
@@ -798,26 +943,27 @@ def fallback(message):
 # START
 # ==========================================
 
-print("GPT Trader AI PRO started")
+if __name__ == "__main__":
+    logging.info("GPT Trader AI PRO starting")
 
-init_database()
+    telegram_chat_id = init_database()
 
-telegram_chat_id = init_database()
+    threading.Thread(
+        target=websocket_worker,
+        daemon=True
+    ).start()
 
-threading.Thread(
-    target=websocket_worker,
-    daemon=True
-).start()
+    threading.Thread(
+        target=automatic_signal_worker,
+        daemon=True
+    ).start()
 
-threading.Thread(
-    target=automatic_signal_worker,
-    daemon=True
-).start()
+    bot.remove_webhook()
 
-bot.remove_webhook()
+    logging.info("GPT Trader AI PRO started")
 
-bot.infinity_polling(
-    skip_pending=True,
-    timeout=30,
-    long_polling_timeout=25
-)
+    bot.infinity_polling(
+        skip_pending=True,
+        timeout=30,
+        long_polling_timeout=25
+    )
