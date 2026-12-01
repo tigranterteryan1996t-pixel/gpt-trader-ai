@@ -40,6 +40,9 @@ TIE_THRESHOLD = 0.000005
 telegram_chat_id = None
 latest_tick = None
 
+# Ավտոմատ ազդանշանները սկզբում անջատված են
+auto_enabled = False
+
 ticks = deque(maxlen=2000)
 pending_signals = []
 
@@ -305,10 +308,7 @@ def on_ws_message(ws, message):
 
 
 def on_ws_error(ws, error):
-    logging.error(
-        "WebSocket error: %s",
-        error
-    )
+    logging.error("WebSocket error: %s", error)
 
 
 def on_ws_close(ws, status_code, message):
@@ -341,14 +341,9 @@ def websocket_worker():
             )
 
         except Exception:
-            logging.exception(
-                "WebSocket connection failed"
-            )
+            logging.exception("WebSocket connection failed")
 
-        logging.info(
-            "Reconnecting in 5 seconds"
-        )
-
+        logging.info("Reconnecting in 5 seconds")
         time.sleep(5)
 
 
@@ -376,7 +371,7 @@ def automatic_signal_worker():
         if current is None or len(history) < 2:
             continue
 
-        # Check completed 5-second predictions.
+        # Ստուգել արդեն ուղարկված ազդանշանների արդյունքները
         remaining = []
 
         for item in pending_signals:
@@ -427,17 +422,17 @@ def automatic_signal_worker():
                 )
 
             except Exception:
-                logging.exception(
-                    "Could not send result"
-                )
+                logging.exception("Could not send result")
 
         pending_signals[:] = remaining
 
-        # Do not send too many signals.
+        # Եթե ավտոմատ ռեժիմն անջատված է՝ նոր ազդանշան չուղարկել
+        if not auto_enabled:
+            continue
+
         if now - last_signal_time < SIGNAL_COOLDOWN:
             continue
 
-        # Find a tick from approximately 3 seconds ago.
         old_ticks = [
             item for item in history
             if item["received_at"] <= now - 3
@@ -447,7 +442,6 @@ def automatic_signal_worker():
             continue
 
         reference = old_ticks[-1]
-
         age = now - reference["received_at"]
 
         if age > 5:
@@ -461,10 +455,7 @@ def automatic_signal_worker():
         if abs(movement) < MOMENTUM_THRESHOLD:
             continue
 
-        direction = (
-            "BUY" if movement > 0 else "SELL"
-        )
-
+        direction = "BUY" if movement > 0 else "SELL"
         entry_price = current_price
 
         signal_item = {
@@ -489,9 +480,7 @@ def automatic_signal_worker():
             )
 
         except Exception:
-            logging.exception(
-                "Could not send automatic signal"
-            )
+            logging.exception("Could not send automatic signal")
 
 
 # =========================
@@ -508,12 +497,39 @@ def start(message):
         message,
         "Բարի գալուստ GPT Trader AI! 🤖\n\n"
         "EUR/USD ուղիղ գների համակարգը միացված է։\n"
-        "Ավտոմատ 5 վայրկյանանոց ազդանշանները "
-        "աշխատում են Demo ռեժիմով։\n\n"
+        "Ավտոմատ ազդանշանները սկզբում անջատված են։\n\n"
         "/price - Ուղիղ գին\n"
         "/signal - Տեխնիկական վերլուծություն\n"
         "/status - Կարգավիճակ\n"
-        "/stats - Արդյունքների վիճակագրություն"
+        "/stats - Վիճակագրություն\n"
+        "/pause - Անջատել ավտոմատ ազդանշանները\n"
+        "/resume - Միացնել ավտոմատ ազդանշանները"
+    )
+
+
+@bot.message_handler(commands=["pause"])
+def pause_command(message):
+    global auto_enabled
+
+    auto_enabled = False
+
+    bot.reply_to(
+        message,
+        "⏸ Ավտոմատ ազդանշաններն անջատված են։\n"
+        "Գրիր /resume՝ միացնելու համար։"
+    )
+
+
+@bot.message_handler(commands=["resume"])
+def resume_command(message):
+    global auto_enabled
+
+    auto_enabled = True
+
+    bot.reply_to(
+        message,
+        "▶️ Ավտոմատ Demo ազդանշանները միացված են։\n"
+        "⚠️ Սա փորձնական ռեժիմ է, շահույթի երաշխիք չկա։"
     )
 
 
@@ -584,15 +600,20 @@ def status(message):
     if current is None:
         info = "Ուղիղ գին՝ դեռ չի ստացվել"
     else:
-        info = (
-            f"Վերջին գին՝ {current['price']:.5f}"
-        )
+        info = f"Վերջին գին՝ {current['price']:.5f}"
+
+    mode = (
+        "Միացված ▶️"
+        if auto_enabled
+        else "Անջատված ⏸"
+    )
 
     bot.reply_to(
         message,
         "GPT Trader AI աշխատում է։\n"
         "Շուկա՝ EUR/USD\n"
         "Ռեժիմ՝ Demo\n"
+        f"Ավտոմատ ազդանշաններ՝ {mode}\n"
         + info
     )
 
@@ -600,11 +621,12 @@ def status(message):
 @bot.message_handler(commands=["stats"])
 def stats(message):
     total = wins + losses + ties
+    decisive = wins + losses
 
-    if total == 0:
+    if decisive == 0:
         accuracy = 0
     else:
-        accuracy = wins / total * 100
+        accuracy = wins / decisive * 100
 
     bot.reply_to(
         message,
@@ -613,7 +635,8 @@ def stats(message):
         f"LOSS՝ {losses}\n"
         f"TIE՝ {ties}\n"
         f"Ընդհանուր՝ {total}\n"
-        f"WIN տոկոս՝ {accuracy:.1f}%"
+        f"WIN տոկոս՝ {accuracy:.1f}%\n"
+        "Հաշվարկ՝ WIN / (WIN + LOSS)"
     )
 
 
@@ -621,7 +644,8 @@ def stats(message):
 def fallback(message):
     bot.reply_to(
         message,
-        "Գրիր /price, /signal, /status կամ /stats։"
+        "Գրիր /price, /signal, /status, /stats, "
+        "/pause կամ /resume։"
     )
 
 
