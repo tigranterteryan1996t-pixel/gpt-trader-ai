@@ -1,106 +1,118 @@
-         bot.reply_to(message, f"💱 {SYMBOL}\nԳին՝ {latest_price:.5f}")
+     remember_chat(message)
+    price = state.get("last_price")
+    if price is None:
+        bot.reply_to(message, "Գինը դեռ հասանելի չէ։ API կարգավիճակ՝ " + state["api_status"])
+    else:
+        bot.reply_to(message, f"💱 {SYMBOL}: {price:.5f}\nԹարմացում՝ {state['last_update']}")
 
 
 @bot.message_handler(commands=["signal"])
-def manual_signal(message):
-    if latest_data is None:
-        bot.reply_to(message, "Շուկայի տվյալները դեռ բեռնվում են։")
+def cmd_signal(message):
+    remember_chat(message)
+    raw = fetch_candles()
+    signal = analyze_market(raw)
+    if not signal:
+        bot.reply_to(message, "Այս պահին ուժեղ ազդանշան չկա կամ տվյալները բավարար չեն։\nAPI՝ " + state["api_status"])
         return
-    result = analyze_market(latest_data)
-    if result:
-        bot.reply_to(message,
-            "📊 Վերլուծության արդյունք\n\n"
-            f"Ուղղություն՝ {result['direction']}\nԳին՝ {result['entry']:.5f}\n"
-            f"SL՝ {result['sl']:.5f}\nTP՝ {result['tp']:.5f}\n"
-            f"Score՝ {result['score']}/5\n\n⚠️ DEMO վերլուծություն է։")
-    else:
-        bot.reply_to(message, "⏳ Հստակ ազդանշանի պայմանները դեռ չեն համընկել։")
+    signal_id = create_signal(signal)
+    bot.reply_to(message, format_signal(signal, signal_id))
 
 
 @bot.message_handler(commands=["status"])
-def status(message):
-    if last_api_error:
-        api_state = "🔴 " + last_api_error
-    elif last_api_success:
-        api_state = "🟢 Տվյալները թարմացվել են"
-    else:
-        api_state = "🟡 Սպասում ենք տվյալներին"
-    price_text = f"{latest_price:.5f}" if latest_price is not None else "Սպասում ենք"
+def cmd_status(message):
+    remember_chat(message)
+    auto = "ON 🟢" if state["auto_enabled"] else "OFF 🔴"
+    price = f"{state['last_price']:.5f}" if state["last_price"] is not None else "Սպասում ենք"
     bot.reply_to(message,
-        "🤖 GPT TRADER AI PRO V5.1\n\nՌեժիմ՝ DEMO\n"
-        f"Ավտոմատ՝ {'ON' if auto_enabled else 'OFF'}\nՇուկա՝ {SYMBOL}\n"
-        f"Գին՝ {price_text}\nAPI՝ {api_state}\n"
-        f"Վերջին թարմացում՝ {last_api_success or 'Չկա'}")
-
-
-@bot.message_handler(commands=["resume"])
-def resume(message):
-    global auto_enabled
-    save_chat(message.chat.id)
-    auto_enabled = True
-    save_setting("auto_enabled", "1")
-    bot.reply_to(message, "▶️ Ավտոմատ DEMO ռեժիմը միացված է։")
-
-
-@bot.message_handler(commands=["pause"])
-def pause(message):
-    global auto_enabled
-    auto_enabled = False
-    save_setting("auto_enabled", "0")
-    bot.reply_to(message, "⏸ Ավտոմատ ռեժիմն անջատված է։")
+        "🤖 GPT TRADER AI PRO V5.1\n"
+        "Ռեժիմ՝ DEMO\n"
+        f"Ավտոմատ՝ {auto}\nՇուկա՝ {SYMBOL}\nԳին՝ {price}\n"
+        f"API՝ {state['api_status']}\nՎերջին թարմացում՝ {state['last_update'] or 'Չկա'}")
 
 
 @bot.message_handler(commands=["stats"])
-def stats(message):
-    with _db_lock:
-        conn = db()
-        rows = dict(conn.execute("SELECT status,COUNT(*) FROM signals GROUP BY status").fetchall())
-        conn.close()
-    wins = rows.get("WIN", 0)
-    losses = rows.get("LOSS", 0)
-    ties = rows.get("TIE", 0)
-    expired = rows.get("EXPIRED", 0)
-    pending = rows.get("PENDING", 0)
-    total = wins + losses
-    win_rate = wins / total * 100 if total else 0.0
+def cmd_stats(message):
+    remember_chat(message)
+    counts, wins, losses, decided, rate, done = get_stats()
+    pending = counts.get("PENDING", 0)
+    ties = counts.get("TIE", 0)
+    expired = counts.get("EXPIRED", 0)
     bot.reply_to(message,
-        "📈 GPT TRADER AI PRO V5.1\nDEMO ՎԻՃԱԿԱԳՐՈՒԹՅՈՒՆ\n\n"
+        "📈 GPT TRADER AI PRO — ՎԻՃԱԿԱԳՐՈՒԹՅՈՒՆ\n\n"
         f"WIN՝ {wins}\nLOSS՝ {losses}\nTIE՝ {ties}\nEXPIRED՝ {expired}\n"
-        f"PENDING՝ {pending}\nԱվարտված (WIN+LOSS)՝ {total}\n"
-        f"WIN տոկոս՝ {win_rate:.1f}%\n\n"
-        "Հաշվարկ՝ WIN / (WIN + LOSS)\n"
-        "TIE-ն չի մտնում տոկոսային հաշվարկի մեջ։\n"
-        "⚠️ DEMO արդյունքները ապագա շահույթ չեն երաշխավորում։")
+        f"Ընդհանուր ավարտված՝ {done}\nՍպասվող՝ {pending}\n"
+        f"WIN տոկոս՝ {rate:.1f}%\nՀաշվարկ՝ WIN / (WIN + LOSS)\n\n"
+        "⚠️ DEMO արդյունքներ են։ TIE և EXPIRED դեպքերը win-rate-ում չեն հաշվվում։")
 
 
 @bot.message_handler(commands=["history"])
-def history(message):
-    with _db_lock:
-        conn = db()
-        rows = conn.execute("SELECT id,direction,entry,status,score FROM signals ORDER BY id DESC LIMIT 10").fetchall()
-        conn.close()
+def cmd_history(message):
+    remember_chat(message)
+    with db_connect() as conn:
+        rows = conn.execute("SELECT * FROM signals ORDER BY id DESC LIMIT 10").fetchall()
     if not rows:
-        bot.reply_to(message, "Պատմությունը դեռ դատարկ է։")
+        bot.reply_to(message, "Դեռ ազդանշաններ չկան։")
         return
-    lines = ["📜 Վերջին 10 ազդանշանները\n"]
-    for signal_id, direction, entry, result, score in rows:
-        entry_text = f"{entry:.5f}" if entry is not None else "N/A"
-        lines.append(f"#{signal_id} {direction} | {entry_text} | {result} | {score}/5")
+    lines = ["🗂 Վերջին 10 ազդանշանները"]
+    for row in rows:
+        lines.append(f"#{row['id']} {row['direction']} {row['entry']:.5f} — {row['status']}")
     bot.reply_to(message, "\n".join(lines))
 
 
-# ==========================================
-# STARTUP
-# ==========================================
-def main():
-    global auto_enabled
-    init_db()
-    auto_enabled = False
-    threading.Thread(target=worker, daemon=True, name="market-worker").start()
-    logger.info("GPT TRADER AI PRO V5.1 started — DEMO only")
-    bot.remove_webhook()
-    bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=25)
+@bot.message_handler(commands=["pause"])
+def cmd_pause(message):
+    remember_chat(message)
+    state["auto_enabled"] = False
+    bot.reply_to(message, "⏸ Ավտոմատ ազդանշաններն անջատված են։")
+
+
+@bot.message_handler(commands=["resume"])
+def cmd_resume(message):
+    remember_chat(message)
+    state["auto_enabled"] = True
+    bot.reply_to(message, "▶️ Ավտոմատ DEMO ազդանշանները միացված են։")
+
+
+def worker():
+    while True:
+        try:
+            raw = fetch_candles()
+            if raw is not None:
+                check_results(raw)
+                if state["auto_enabled"]:
+                    now = time.time()
+                    if now - state["last_signal_at"] >= SIGNAL_COOLDOWN:
+                        signal = analyze_market(raw)
+                        if signal:
+                            signal_id = create_signal(signal)
+                            state["last_signal_at"] = now
+                            chat_id = state.get("chat_id")
+                            if chat_id:
+                                bot.send_message(chat_id, format_signal(signal, signal_id))
+        except Exception:
+            log.exception("Worker error")
+        time.sleep(5)
+
+
+def run_telegram_polling():
+    # A 409 means another process is polling with the same bot token.
+    # Stop this process instead of repeatedly fighting the other poller.
+    while True:
+        try:
+            log.info("Starting Telegram polling (single-poller mode)")
+            bot.polling(non_stop=False, timeout=25, long_polling_timeout=25, skip_pending=True)
+        except ApiTelegramException as exc:
+            if getattr(exc, "error_code", None) == 409 or "409" in str(exc):
+                log.critical("Telegram 409 Conflict: another process is using this bot token. Stop duplicate Railway deployment/process.")
+                raise SystemExit(1)
+            log.exception("Telegram API error")
+            time.sleep(15)
+        except Exception:
+            log.exception("Telegram polling error")
+            time.sleep(15)
 
 
 if __name__ == "__main__":
-    main()
+    init_db()
+    threading.Thread(target=worker, daemon=True, name="market-worker").start()
+    run_telegram_polling()
