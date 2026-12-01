@@ -1,5 +1,7 @@
 
 import os
+import time
+import logging
 import requests
 import pandas as pd
 import telebot
@@ -7,27 +9,27 @@ import telebot
 TOKEN = os.getenv("BOT_TOKEN")
 API_KEY = os.getenv("TWELVE_DATA_API_KEY")
 
-if not TOKEN:
-    raise ValueError("BOT_TOKEN is missing")
-
-if not API_KEY:
-    raise ValueError("TWELVE_DATA_API_KEY is missing")
+if not TOKEN or not API_KEY:
+    raise ValueError("Missing BOT_TOKEN or TWELVE_DATA_API_KEY")
 
 bot = telebot.TeleBot(TOKEN)
 
-PAIRS = {
-    "EUR/USD": "EUR/USD",
-    "GBP/USD": "GBP/USD",
-    "XAU/USD": "XAU/USD"
-}
+logging.basicConfig(level=logging.INFO)
 
-def get_market_data(symbol):
+SYMBOL = "EUR/USD"
+CHECK_INTERVAL = 60
+last_signal = None
+
+INTERVALS = ["1min", "5min", "15min"]
+
+
+def get_data(interval):
     url = "https://api.twelvedata.com/time_series"
 
     params = {
-        "symbol": symbol,
-        "interval": "1h",
-        "outputsize": 100,
+        "symbol": SYMBOL,
+        "interval": interval,
+        "outputsize": 150,
         "apikey": API_KEY
     }
 
@@ -40,141 +42,199 @@ def get_market_data(symbol):
         raise ValueError(data.get("message", "Market data unavailable"))
 
     df = pd.DataFrame(data["values"])
-    df["close"] = pd.to_numeric(df["close"])
     df = df.iloc[::-1].reset_index(drop=True)
 
-    if len(df) < 50:
-        raise ValueError("Not enough market data")
+    for col in ["open", "high", "low", "close"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = df.dropna().reset_index(drop=True)
+
+    if len(df) < 60:
+        raise ValueError("Not enough candles")
 
     return df
 
-def analyze_market(symbol):
-    df = get_market_data(symbol)
 
+def calculate_indicators(df):
     close = df["close"]
 
+    df["ema9"] = close.ewm(span=9, adjust=False).mean()
     df["ema20"] = close.ewm(span=20, adjust=False).mean()
     df["ema50"] = close.ewm(span=50, adjust=False).mean()
 
     delta = close.diff()
+
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
 
     avg_gain = gain.ewm(
-        alpha=1/14, adjust=False, min_periods=14
+        alpha=1/14,
+        adjust=False,
+        min_periods=14
     ).mean()
 
     avg_loss = loss.ewm(
-        alpha=1/14, adjust=False, min_periods=14
+        alpha=1/14,
+        adjust=False,
+        min_periods=14
     ).mean()
 
-    rs = avg_gain / avg_loss.replace(0, float("nan"))
+    rs = avg_gain / avg_loss.replace(0, 1e-10)
     df["rsi"] = 100 - (100 / (1 + rs))
 
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
 
-    macd = ema12 - ema26
-    signal_line = macd.ewm(span=9, adjust=False).mean()
+    df["macd"] = ema12 - ema26
+    df["macd_signal"] = df["macd"].ewm(
+        span=9,
+        adjust=False
+    ).mean()
 
-    last = df.iloc[-1]
-    previous = df.iloc[-2]
+    previous_close = close.shift(1)
 
-    price = float(last["close"])
-    rsi = float(last["rsi"])
+    tr = pd.concat([
+        df["high"] - df["low"],
+        (df["high"] - previous_close).abs(),
+        (df["low"] - previous_close).abs()
+    ], axis=1).max(axis=1)
 
-    bullish = (
-        last["ema20"] > last["ema50"]
-        and macd.iloc[-1] > signal_line.iloc[-1]
-    )
+    df["atr"] = tr.ewm(
+        alpha=1/14,
+        adjust=False
+    ).mean()
 
-    bearish = (
-        last["ema20"] < last["ema50"]
-        and macd.iloc[-1] < signal_line.iloc[-1]
-    )
+    return df
 
-    if bullish and 50 <= rsi < 70:
+
+def analyze_market():
+    frames = {}
+
+    for interval in INTERVALS:
+        frames[interval] = calculate_indicators(
+            get_data(interval)
+        )
+
+    one = frames["1min"].iloc[-1]
+    five = frames["5min"].iloc[-1]
+    fifteen = frames["15min"].iloc[-1]
+
+    price = float(one["close"])
+    atr = float(one["atr"])
+    rsi = float(one["rsi"])
+
+    buy_conditions = [
+        five["ema20"] > five["ema50"],
+        fifteen["ema20"] > fifteen["ema50"],
+        one["ema9"] > one["ema20"],
+        one["macd"] > one["macd_signal"],
+        50 < rsi < 68
+    ]
+
+    sell_conditions = [
+        five["ema20"] < five["ema50"],
+        fifteen["ema20"] < fifteen["ema50"],
+        one["ema9"] < one["ema20"],
+        one["macd"] < one["macd_signal"],
+        32 < rsi < 50
+    ]
+
+    buy_score = sum(buy_conditions)
+    sell_score = sum(sell_conditions)
+
+    decision = "WAIT"
+    entry = price
+    stop_loss = None
+    take_profit = None
+
+    if buy_score == 5:
         decision = "BUY"
-    elif bearish and 30 < rsi <= 50:
+        stop_loss = price - (1.5 * atr)
+        take_profit = price + (2.0 * atr)
+
+    elif sell_score == 5:
         decision = "SELL"
-    else:
-        decision = "WAIT"
+        stop_loss = price + (1.5 * atr)
+        take_profit = price - (2.0 * atr)
 
     return {
+        "decision": decision,
         "price": price,
         "rsi": rsi,
-        "ema20": float(last["ema20"]),
-        "ema50": float(last["ema50"]),
-        "macd": float(macd.iloc[-1]),
-        "signal": decision,
-        "time": str(last["datetime"])
+        "atr": atr,
+        "entry": entry,
+        "sl": stop_loss,
+        "tp": take_profit,
+        "score": max(buy_score, sell_score),
+        "time": str(frames["1min"].iloc[-1]["datetime"])
     }
+
 
 @bot.message_handler(commands=["start"])
 def start(message):
     bot.reply_to(
         message,
         "Բարի գալուստ GPT Trader AI! 🤖\n\n"
-        "Իրական Forex տվյալների վերլուծություն։\n"
-        "Գրիր /help՝ հրամանների համար։"
+        "EUR/USD Scalping Demo համակարգ։\n\n"
+        "/signal - Վերլուծություն\n"
+        "/status - Բոտի կարգավիճակ"
     )
 
-@bot.message_handler(commands=["help"])
-def help_command(message):
-    bot.reply_to(
-        message,
-        "/start - Սկսել\n"
-        "/signal - EUR/USD վերլուծություն\n"
-        "/eurusd - EUR/USD\n"
-        "/gbpusd - GBP/USD\n"
-        "/xauusd - XAU/USD"
-    )
 
-def send_analysis(message, symbol):
+@bot.message_handler(commands=["signal", "eurusd"])
+def signal(message):
     try:
-        result = analyze_market(symbol)
+        result = analyze_market()
 
-        text = (
-            f"📊 GPT Trader AI\n\n"
-            f"Շուկա՝ {symbol}\n"
-            f"Գին՝ {result['price']}\n"
-            f"RSI: {result['rsi']:.2f}\n"
-            f"EMA 20: {result['ema20']:.5f}\n"
-            f"EMA 50: {result['ema50']:.5f}\n"
-            f"MACD: {result['macd']:.6f}\n\n"
-            f"Որոշում՝ {result['signal']}\n"
-            f"Ժամանակ՝ {result['time']}\n\n"
-            "⚠️ Վերլուծական ազդանշան է, "
-            "ոչ ֆինանսական երաշխիք։ Demo ռեժիմ։"
-        )
+        if result["decision"] == "WAIT":
+            text = (
+                "📊 GPT Trader AI\n\n"
+                "Շուկա՝ EUR/USD\n"
+                "Որոշում՝ WAIT ⏳\n"
+                f"Գին՝ {result['price']:.5f}\n"
+                f"RSI՝ {result['rsi']:.2f}\n"
+                f"Հաստատում՝ {result['score']}/5\n\n"
+                "Հստակ ազդանշան չկա։"
+            )
+        else:
+            text = (
+                "📊 GPT Trader AI\n\n"
+                "Շուկա՝ EUR/USD\n"
+                f"Ազդանշան՝ {result['decision']}\n\n"
+                f"Entry՝ {result['entry']:.5f}\n"
+                f"Stop Loss՝ {result['sl']:.5f}\n"
+                f"Take Profit՝ {result['tp']:.5f}\n"
+                f"RSI՝ {result['rsi']:.2f}\n"
+                f"Հաստատում՝ {result['score']}/5\n\n"
+                "⚠️ Demo ազդանշան է։"
+            )
 
         bot.reply_to(message, text)
 
     except Exception as error:
-        print("ANALYSIS ERROR:", repr(error))
+        logging.exception("Analysis error")
         bot.reply_to(
             message,
-            "Շուկայական տվյալները ստանալ չհաջողվեց։ "
-            "Փորձիր մի փոքր ուշ։"
+            "Տվյալները ստանալ չհաջողվեց։ Փորձիր ավելի ուշ։"
         )
 
-@bot.message_handler(commands=["signal", "eurusd"])
-def eurusd(message):
-    send_analysis(message, "EUR/USD")
 
-@bot.message_handler(commands=["gbpusd"])
-def gbpusd(message):
-    send_analysis(message, "GBP/USD")
+@bot.message_handler(commands=["status"])
+def status(message):
+    bot.reply_to(
+        message,
+        "GPT Trader AI աշխատում է։\n"
+        "Շուկա՝ EUR/USD\n"
+        "Ռեժիմ՝ Demo"
+    )
 
-@bot.message_handler(commands=["xauusd"])
-def xauusd(message):
-    send_analysis(message, "XAU/USD")
 
 @bot.message_handler(func=lambda message: True)
 def fallback(message):
-    bot.reply_to(message, "Գրիր /help՝ հրամանները տեսնելու համար։")
+    bot.reply_to(message, "Գրիր /help կամ /signal։")
 
-print("GPT Trader AI starting...")
+
+print("GPT Trader AI started")
 
 bot.remove_webhook()
 bot.infinity_polling(
