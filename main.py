@@ -1,10 +1,15 @@
-
+ 
 import os
 import time
+import json
 import logging
+import threading
+from urllib.parse import quote
+
 import requests
 import pandas as pd
 import telebot
+import websocket
 
 TOKEN = os.getenv("BOT_TOKEN")
 API_KEY = os.getenv("TWELVE_DATA_API_KEY")
@@ -13,19 +18,15 @@ if not TOKEN or not API_KEY:
     raise ValueError("Missing BOT_TOKEN or TWELVE_DATA_API_KEY")
 
 bot = telebot.TeleBot(TOKEN)
-
 logging.basicConfig(level=logging.INFO)
 
 SYMBOL = "EUR/USD"
-CHECK_INTERVAL = 60
-last_signal = None
-
 INTERVALS = ["1min", "5min", "15min"]
+latest_tick = None
 
 
 def get_data(interval):
     url = "https://api.twelvedata.com/time_series"
-
     params = {
         "symbol": SYMBOL,
         "interval": interval,
@@ -35,7 +36,6 @@ def get_data(interval):
 
     response = requests.get(url, params=params, timeout=20)
     response.raise_for_status()
-
     data = response.json()
 
     if "values" not in data:
@@ -63,20 +63,15 @@ def calculate_indicators(df):
     df["ema50"] = close.ewm(span=50, adjust=False).mean()
 
     delta = close.diff()
-
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
 
     avg_gain = gain.ewm(
-        alpha=1/14,
-        adjust=False,
-        min_periods=14
+        alpha=1/14, adjust=False, min_periods=14
     ).mean()
 
     avg_loss = loss.ewm(
-        alpha=1/14,
-        adjust=False,
-        min_periods=14
+        alpha=1/14, adjust=False, min_periods=14
     ).mean()
 
     rs = avg_gain / avg_loss.replace(0, 1e-10)
@@ -87,8 +82,7 @@ def calculate_indicators(df):
 
     df["macd"] = ema12 - ema26
     df["macd_signal"] = df["macd"].ewm(
-        span=9,
-        adjust=False
+        span=9, adjust=False
     ).mean()
 
     previous_close = close.shift(1)
@@ -99,10 +93,7 @@ def calculate_indicators(df):
         (df["low"] - previous_close).abs()
     ], axis=1).max(axis=1)
 
-    df["atr"] = tr.ewm(
-        alpha=1/14,
-        adjust=False
-    ).mean()
+    df["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
 
     return df
 
@@ -111,9 +102,7 @@ def analyze_market():
     frames = {}
 
     for interval in INTERVALS:
-        frames[interval] = calculate_indicators(
-            get_data(interval)
-        )
+        frames[interval] = calculate_indicators(get_data(interval))
 
     one = frames["1min"].iloc[-1]
     five = frames["5min"].iloc[-1]
@@ -123,7 +112,7 @@ def analyze_market():
     atr = float(one["atr"])
     rsi = float(one["rsi"])
 
-    buy_conditions = [
+    buy = [
         five["ema20"] > five["ema50"],
         fifteen["ema20"] > fifteen["ema50"],
         one["ema9"] > one["ema20"],
@@ -131,7 +120,7 @@ def analyze_market():
         50 < rsi < 68
     ]
 
-    sell_conditions = [
+    sell = [
         five["ema20"] < five["ema50"],
         fifteen["ema20"] < fifteen["ema50"],
         one["ema9"] < one["ema20"],
@@ -139,35 +128,105 @@ def analyze_market():
         32 < rsi < 50
     ]
 
-    buy_score = sum(buy_conditions)
-    sell_score = sum(sell_conditions)
+    buy_score = sum(buy)
+    sell_score = sum(sell)
 
     decision = "WAIT"
-    entry = price
-    stop_loss = None
-    take_profit = None
+    sl = None
+    tp = None
 
     if buy_score == 5:
         decision = "BUY"
-        stop_loss = price - (1.5 * atr)
-        take_profit = price + (2.0 * atr)
-
+        sl = price - 1.5 * atr
+        tp = price + 2.0 * atr
     elif sell_score == 5:
         decision = "SELL"
-        stop_loss = price + (1.5 * atr)
-        take_profit = price - (2.0 * atr)
+        sl = price + 1.5 * atr
+        tp = price - 2.0 * atr
 
     return {
         "decision": decision,
         "price": price,
         "rsi": rsi,
-        "atr": atr,
-        "entry": entry,
-        "sl": stop_loss,
-        "tp": take_profit,
-        "score": max(buy_score, sell_score),
-        "time": str(frames["1min"].iloc[-1]["datetime"])
+        "entry": price,
+        "sl": sl,
+        "tp": tp,
+        "score": max(buy_score, sell_score)
     }
+
+
+def on_ws_open(ws):
+    logging.info("Twelve Data WebSocket connected")
+
+    ws.send(json.dumps({
+        "action": "subscribe",
+        "params": {"symbols": SYMBOL}
+    }))
+
+    def heartbeat():
+        while ws.sock and ws.sock.connected:
+            time.sleep(10)
+            try:
+                if ws.sock and ws.sock.connected:
+                    ws.send(json.dumps({"action": "heartbeat"}))
+            except Exception:
+                logging.exception("Heartbeat failed")
+                break
+
+    threading.Thread(target=heartbeat, daemon=True).start()
+
+
+def on_ws_message(ws, message):
+    global latest_tick
+
+    try:
+        event = json.loads(message)
+
+        if event.get("event") == "price":
+            if event.get("symbol") == SYMBOL:
+                latest_tick = {
+                    "price": float(event["price"]),
+                    "timestamp": time.time()
+                }
+                logging.info("EUR/USD live price: %s",
+                             latest_tick["price"])
+        else:
+            logging.info("WebSocket message: %s", event)
+
+    except Exception:
+        logging.exception("Message processing error")
+
+
+def on_ws_error(ws, error):
+    logging.error("WebSocket error: %s", error)
+
+
+def on_ws_close(ws, status_code, message):
+    logging.warning("WebSocket closed: %s %s",
+                    status_code, message)
+
+
+def websocket_worker():
+    url = (
+        "wss://ws.twelvedata.com/v1/quotes/price?apikey="
+        + quote(API_KEY, safe="")
+    )
+
+    while True:
+        try:
+            ws = websocket.WebSocketApp(
+                url,
+                on_open=on_ws_open,
+                on_message=on_ws_message,
+                on_error=on_ws_error,
+                on_close=on_ws_close
+            )
+            ws.run_forever()
+        except Exception:
+            logging.exception("WebSocket connection failed")
+
+        logging.info("Reconnecting in 5 seconds")
+        time.sleep(5)
 
 
 @bot.message_handler(commands=["start"])
@@ -175,9 +234,26 @@ def start(message):
     bot.reply_to(
         message,
         "Բարի գալուստ GPT Trader AI! 🤖\n\n"
-        "EUR/USD Scalping Demo համակարգ։\n\n"
-        "/signal - Վերլուծություն\n"
-        "/status - Բոտի կարգավիճակ"
+        "EUR/USD ուղիղ գների համակարգը միացված է։\n\n"
+        "/price - Ուղիղ գին\n"
+        "/signal - Շուկայի վերլուծություն\n"
+        "/status - Կարգավիճակ"
+    )
+
+
+@bot.message_handler(commands=["price"])
+def price_command(message):
+    if latest_tick is None:
+        bot.reply_to(
+            message,
+            "Սպասում եմ EUR/USD-ի առաջին ուղիղ գնին։"
+        )
+        return
+
+    bot.reply_to(
+        message,
+        f"📡 EUR/USD՝ {latest_tick['price']:.5f}\n"
+        f"Ժամանակ՝ {time.strftime('%H:%M:%S')}"
     )
 
 
@@ -187,31 +263,31 @@ def signal(message):
         result = analyze_market()
 
         if result["decision"] == "WAIT":
-            text = (
+            reply = (
                 "📊 GPT Trader AI\n\n"
                 "Շուկա՝ EUR/USD\n"
                 "Որոշում՝ WAIT ⏳\n"
                 f"Գին՝ {result['price']:.5f}\n"
                 f"RSI՝ {result['rsi']:.2f}\n"
-                f"Հաստատում՝ {result['score']}/5\n\n"
+                f"Հաստատում՝ {result['score']}/5\n"
                 "Հստակ ազդանշան չկա։"
             )
         else:
-            text = (
+            reply = (
                 "📊 GPT Trader AI\n\n"
                 "Շուկա՝ EUR/USD\n"
-                f"Ազդանշան՝ {result['decision']}\n\n"
+                f"Ազդանշան՝ {result['decision']}\n"
                 f"Entry՝ {result['entry']:.5f}\n"
                 f"Stop Loss՝ {result['sl']:.5f}\n"
                 f"Take Profit՝ {result['tp']:.5f}\n"
                 f"RSI՝ {result['rsi']:.2f}\n"
-                f"Հաստատում՝ {result['score']}/5\n\n"
+                f"Հաստատում՝ {result['score']}/5\n"
                 "⚠️ Demo ազդանշան է։"
             )
 
-        bot.reply_to(message, text)
+        bot.reply_to(message, reply)
 
-    except Exception as error:
+    except Exception:
         logging.exception("Analysis error")
         bot.reply_to(
             message,
@@ -221,22 +297,33 @@ def signal(message):
 
 @bot.message_handler(commands=["status"])
 def status(message):
+    if latest_tick is None:
+        info = "Ուղիղ գին՝ դեռ չի ստացվել"
+    else:
+        info = f"Վերջին գին՝ {latest_tick['price']:.5f}"
+
     bot.reply_to(
         message,
         "GPT Trader AI աշխատում է։\n"
         "Շուկա՝ EUR/USD\n"
-        "Ռեժիմ՝ Demo"
+        "Ռեժիմ՝ Demo\n" + info
     )
 
 
 @bot.message_handler(func=lambda message: True)
 def fallback(message):
-    bot.reply_to(message, "Գրիր /help կամ /signal։")
+    bot.reply_to(message, "Գրիր /price կամ /signal։")
 
 
 print("GPT Trader AI started")
 
+threading.Thread(
+    target=websocket_worker,
+    daemon=True
+).start()
+
 bot.remove_webhook()
+
 bot.infinity_polling(
     skip_pending=True,
     timeout=30,
