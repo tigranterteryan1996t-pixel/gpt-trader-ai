@@ -2,3 +2,4 @@ pyTelegramBotAPI
 requests
 pandas
 openai
+websocket-client
