@@ -13,7 +13,7 @@ import telebot
 from telebot.apihelper import ApiTelegramException
 
 # ============================================================
-# GPT TRADER AI PRO V5.1 — DEMO ONLY
+# GPT TRADER AI PRO V5.2 — DEMO ONLY
 # ============================================================
 
 TOKEN = os.getenv("BOT_TOKEN")
@@ -26,7 +26,7 @@ API_INTERVAL = 60
 API_OUTPUTSIZE = 1000
 API_TIMEOUT = 20
 
-MIN_SCORE = 5
+MIN_SCORE = 6
 SIGNAL_COOLDOWN = 300
 SIGNAL_EXPIRY_MINUTES = 15
 
@@ -38,7 +38,6 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(message)s",
     handlers=[logging.StreamHandler(sys.stdout)],
 )
-
 log = logging.getLogger("gpt-trader")
 
 if not TOKEN:
@@ -51,6 +50,7 @@ bot = telebot.TeleBot(TOKEN, threaded=True)
 
 state_lock = threading.RLock()
 api_lock = threading.Lock()
+signal_lock = threading.Lock()
 
 state = {
     "auto_enabled": False,
@@ -64,12 +64,16 @@ state = {
 }
 
 
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
 # ============================================================
 # DATABASE
 # ============================================================
 
 def db_connect():
-    conn = sqlite3.connect(DB_PATH, timeout=20)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -98,9 +102,10 @@ def init_db():
             )
         """)
 
-        columns = {
-            row[1]
-            for row in conn.execute("PRAGMA table_info(signals)")
+        existing = {
+            r[1] for r in conn.execute(
+                "PRAGMA table_info(signals)"
+            )
         }
 
         migrations = {
@@ -115,10 +120,10 @@ def init_db():
             "result_at": "TEXT",
         }
 
-        for name, sql_type in migrations.items():
-            if name not in columns:
+        for name, definition in migrations.items():
+            if name not in existing:
                 conn.execute(
-                    f"ALTER TABLE signals ADD COLUMN {name} {sql_type}"
+                    f"ALTER TABLE signals ADD COLUMN {name} {definition}"
                 )
 
         row = conn.execute(
@@ -133,8 +138,8 @@ def save_setting(key, value):
     with db_connect() as conn:
         conn.execute(
             """
-            INSERT INTO settings(key, value)
-            VALUES(?, ?)
+            INSERT INTO settings(key,value)
+            VALUES(?,?)
             ON CONFLICT(key)
             DO UPDATE SET value=excluded.value
             """,
@@ -142,22 +147,18 @@ def save_setting(key, value):
         )
 
 
-def utc_now():
-    return datetime.now(timezone.utc)
-
-
 # ============================================================
 # MARKET DATA
 # ============================================================
 
-def fetch_candles(force=False):
-    now_ts = time.time()
+def fetch_candles():
+    now = time.time()
 
     with api_lock:
-        if not force and now_ts < state["next_api_request"]:
+        if now < state["next_api_request"]:
             return state["raw"]
 
-        state["next_api_request"] = now_ts + API_INTERVAL
+        state["next_api_request"] = now + API_INTERVAL
 
     params = {
         "symbol": SYMBOL,
@@ -175,22 +176,22 @@ def fetch_candles(force=False):
         )
 
         if response.status_code == 429:
-            retry = response.headers.get("Retry-After")
+            retry = response.headers.get("Retry-After", "120")
 
-            wait_seconds = (
+            wait = (
                 max(120, int(retry))
-                if retry and retry.isdigit()
+                if str(retry).isdigit()
                 else 120
             )
 
-            state["next_api_request"] = time.time() + wait_seconds
+            state["next_api_request"] = time.time() + wait
             state["api_status"] = (
-                f"🔴 429 — սպասում ենք {wait_seconds} վրկ."
+                f"🔴 429 — սպասում ենք {wait} վրկ."
             )
 
             log.warning(
-                "Twelve Data rate limit. Waiting %s seconds",
-                wait_seconds,
+                "Twelve Data rate limit; waiting %s seconds",
+                wait,
             )
 
             return state["raw"]
@@ -206,7 +207,10 @@ def fetch_candles(force=False):
 
             state["api_status"] = f"🔴 API: {message}"
 
-            log.warning("Twelve Data response: %s", message)
+            log.warning(
+                "Twelve Data response: %s",
+                message,
+            )
 
             if "429" in str(message):
                 state["next_api_request"] = time.time() + 120
@@ -216,7 +220,9 @@ def fetch_candles(force=False):
         df = pd.DataFrame(payload["values"])
 
         if df.empty:
-            state["api_status"] = "🔴 API-ից դատարկ տվյալներ են եկել"
+            state["api_status"] = (
+                "🔴 API-ից դատարկ տվյալներ են եկել"
+            )
             return state["raw"]
 
         df["datetime"] = pd.to_datetime(
@@ -226,10 +232,19 @@ def fetch_candles(force=False):
         )
 
         for col in ("open", "high", "low", "close"):
-            df[col] = pd.to_numeric(df[col], errors="coerce")
+            df[col] = pd.to_numeric(
+                df[col],
+                errors="coerce",
+            )
 
         df = df.dropna(
-            subset=["datetime", "open", "high", "low", "close"]
+            subset=[
+                "datetime",
+                "open",
+                "high",
+                "low",
+                "close",
+            ]
         )
 
         df = (
@@ -238,21 +253,25 @@ def fetch_candles(force=False):
             .set_index("datetime")
         )
 
+        # Միայն փակված 1 րոպեանոց մոմեր։
         current_minute = utc_now().replace(
             second=0,
             microsecond=0,
         )
 
-        # Օգտագործում ենք միայն փակված 1 րոպեանոց մոմերը։
         df = df[df.index < current_minute]
 
-        if len(df) < 100:
-            state["api_status"] = f"🟡 Քիչ տվյալներ՝ {len(df)} մոմ"
+        if len(df) < 200:
+            state["api_status"] = (
+                f"🟡 Բավարար տվյալներ չկան՝ {len(df)} մոմ"
+            )
             return state["raw"]
 
         with state_lock:
             state["raw"] = df
-            state["last_price"] = float(df["close"].iloc[-1])
+            state["last_price"] = float(
+                df["close"].iloc[-1]
+            )
             state["last_update"] = utc_now().strftime(
                 "%Y-%m-%d %H:%M:%S UTC"
             )
@@ -324,14 +343,26 @@ def add_indicators(df):
 
     rs = gain / loss.replace(0, float("nan"))
 
-    out["rsi"] = 100 - (100 / (1 + rs))
+    rsi = 100 - (100 / (1 + rs))
 
-    high_low = out["high"] - out["low"]
-    high_close = (out["high"] - close.shift()).abs()
-    low_close = (out["low"] - close.shift()).abs()
+    rsi = rsi.mask(
+        (loss == 0) & (gain > 0),
+        100,
+    )
+
+    rsi = rsi.mask(
+        (loss == 0) & (gain == 0),
+        50,
+    )
+
+    out["rsi"] = rsi
 
     tr = pd.concat(
-        [high_low, high_close, low_close],
+        [
+            out["high"] - out["low"],
+            (out["high"] - close.shift()).abs(),
+            (out["low"] - close.shift()).abs(),
+        ],
         axis=1,
     ).max(axis=1)
 
@@ -340,70 +371,70 @@ def add_indicators(df):
         adjust=False,
     ).mean()
 
-    ema12 = close.ewm(
-        span=12,
-        adjust=False,
-    ).mean()
+    macd = (
+        close.ewm(span=12, adjust=False).mean()
+        - close.ewm(span=26, adjust=False).mean()
+    )
 
-    ema26 = close.ewm(
-        span=26,
-        adjust=False,
-    ).mean()
+    out["macd"] = macd
 
-    out["macd"] = ema12 - ema26
-
-    out["macd_signal"] = out["macd"].ewm(
+    out["macd_signal"] = macd.ewm(
         span=9,
         adjust=False,
     ).mean()
 
+    out["macd_hist"] = (
+        out["macd"] - out["macd_signal"]
+    )
+
     return out.dropna()
 
 
-def resample_candles(df, minutes):
-    rule = f"{minutes}min"
-
-    return (
-        df.resample(
-            rule,
-            label="left",
-            closed="left",
-        )
-        .agg({
-            "open": "first",
-            "high": "max",
-            "low": "min",
-            "close": "last",
-        })
-        .dropna()
+def closed_resample(df, minutes):
+    # Բաց 5 և 15 րոպեանոց մոմերը չենք օգտագործում։
+    current_bucket = utc_now().floor(
+        f"{minutes}min"
     )
+
+    out = df.resample(
+        f"{minutes}min",
+        label="left",
+        closed="left",
+    ).agg({
+        "open": "first",
+        "high": "max",
+        "low": "min",
+        "close": "last",
+    }).dropna()
+
+    return out[out.index < current_bucket]
 
 
 # ============================================================
-# MARKET ANALYSIS
+# ADVANCED MARKET ANALYSIS
 # ============================================================
 
 def analyze_market(raw):
-    if raw is None or len(raw) < 200:
+    if raw is None or len(raw) < 750:
         return None
 
     one = add_indicators(raw)
 
     five = add_indicators(
-        resample_candles(raw, 5)
+        closed_resample(raw, 5)
     )
 
     fifteen = add_indicators(
-        resample_candles(raw, 15)
+        closed_resample(raw, 15)
     )
 
     if (
         len(one) < 60
-        or len(five) < 50
-        or len(fifteen) < 50
+        or len(five) < 30
+        or len(fifteen) < 5
     ):
         log.info(
-            "Not enough candles: 1m=%s 5m=%s 15m=%s",
+            "Insufficient closed candles: 1m=%s 5m=%s 15m=%s",
             len(one),
             len(five),
             len(fifteen),
@@ -414,62 +445,78 @@ def analyze_market(raw):
     b = five.iloc[-1]
     c = fifteen.iloc[-1]
 
-    score_buy = 0
-    score_sell = 0
+    # Բարձր ժամանակահատվածները պետք է համաձայն լինեն։
+    buy_trend = (
+        c.ema9 > c.ema21 > c.ema50
+        and b.ema9 > b.ema21 > b.ema50
+    )
 
-    # 15-minute trend
-    if c.ema9 > c.ema21 > c.ema50:
-        score_buy += 2
-    elif c.ema9 < c.ema21 < c.ema50:
-        score_sell += 2
+    sell_trend = (
+        c.ema9 < c.ema21 < c.ema50
+        and b.ema9 < b.ema21 < b.ema50
+    )
 
-    # 5-minute trend
-    if b.ema9 > b.ema21 > b.ema50:
-        score_buy += 2
-    elif b.ema9 < b.ema21 < b.ema50:
-        score_sell += 2
+    if not (buy_trend or sell_trend):
+        return None
 
-    # 1-minute trend
-    if a.ema9 > a.ema21:
-        score_buy += 1
-    elif a.ema9 < a.ema21:
-        score_sell += 1
+    direction = "BUY" if buy_trend else "SELL"
 
-    # MACD
-    if a.macd > a.macd_signal:
-        score_buy += 1
-    elif a.macd < a.macd_signal:
-        score_sell += 1
+    score = 4
 
-    # RSI
-    if 50 <= a.rsi <= 68:
-        score_buy += 1
-    elif 32 <= a.rsi <= 50:
-        score_sell += 1
+    if direction == "BUY":
 
-    if score_buy >= MIN_SCORE and score_buy > score_sell:
-        direction = "BUY"
-        score = score_buy
+        if a.ema9 > a.ema21 and a.close > a.ema21:
+            score += 1
 
-    elif score_sell >= MIN_SCORE and score_sell > score_buy:
-        direction = "SELL"
-        score = score_sell
+        if 52 <= a.rsi <= 67:
+            score += 1
+
+        if a.macd_hist > 0:
+            score += 1
+
+        if a.close > a.open:
+            score += 1
+
+        distance = float(a.close - a.ema21)
 
     else:
+
+        if a.ema9 < a.ema21 and a.close < a.ema21:
+            score += 1
+
+        if 33 <= a.rsi <= 48:
+            score += 1
+
+        if a.macd_hist < 0:
+            score += 1
+
+        if a.close < a.open:
+            score += 1
+
+        distance = float(a.ema21 - a.close)
+
+    atr = float(a.atr)
+
+    # Չմտնել չափազանց ուշացած կամ թույլ շարժման մեջ։
+    if (
+        atr <= 0
+        or distance < 0
+        or distance > 1.2 * atr
+        or score < MIN_SCORE
+    ):
         return None
 
     entry = float(a.close)
-    atr = float(a.atr)
 
-    if not atr or atr <= 0:
-        return None
+    sl_distance = ATR_SL_MULTIPLIER * atr
+    tp_distance = ATR_TP_MULTIPLIER * atr
 
     if direction == "BUY":
-        sl = entry - ATR_SL_MULTIPLIER * atr
-        tp = entry + ATR_TP_MULTIPLIER * atr
+        sl = entry - sl_distance
+        tp = entry + tp_distance
     else:
-        sl = entry + ATR_SL_MULTIPLIER * atr
-        tp = entry - ATR_TP_MULTIPLIER * atr
+        sl = entry + sl_distance
+        tp = entry - tp_distance
 
     return {
         "direction": direction,
@@ -478,17 +525,42 @@ def analyze_market(raw):
         "sl": sl,
         "tp": tp,
         "candle_time": a.name.isoformat(),
+        "rsi": float(a.rsi),
+        "atr": atr,
     }
 
 
 # ============================================================
-# SIGNALS
+# SIGNAL MANAGEMENT
 # ============================================================
 
 def create_signal(signal):
-    now = utc_now().isoformat()
+    # Նույն մոմից երկրորդ ազդանշան չենք ստեղծում։
+    with signal_lock, db_connect() as conn:
 
-    with db_connect() as conn:
+        duplicate = conn.execute(
+            """
+            SELECT id FROM signals
+            WHERE candle_time=?
+            LIMIT 1
+            """,
+            (signal["candle_time"],),
+        ).fetchone()
+
+        if duplicate:
+            return None
+
+        pending = conn.execute(
+            """
+            SELECT id FROM signals
+            WHERE status='PENDING'
+            LIMIT 1
+            """
+        ).fetchone()
+
+        if pending:
+            return None
+
         cur = conn.execute(
             """
             INSERT INTO signals(
@@ -504,7 +576,7 @@ def create_signal(signal):
             VALUES(?,?,?,?,?,?,?,'PENDING')
             """,
             (
-                now,
+                utc_now().isoformat(),
                 signal["candle_time"],
                 signal["direction"],
                 signal["entry"],
@@ -525,31 +597,43 @@ def format_signal(signal, signal_id):
     )
 
     return (
-        f"📊 GPT TRADER AI PRO — DEMO\n\n"
+        "📊 GPT TRADER AI PRO V5.2 — DEMO\n\n"
         f"{side} | {SYMBOL}\n"
         f"Մուտք՝ {signal['entry']:.5f}\n"
         f"Stop Loss՝ {signal['sl']:.5f}\n"
         f"Take Profit՝ {signal['tp']:.5f}\n"
-        f"Գնահատական՝ {signal['score']}/7\n"
+        f"Գնահատական՝ {signal['score']}/8\n"
+        f"RSI՝ {signal['rsi']:.1f}\n"
         f"Ժամկետ՝ մինչև {SIGNAL_EXPIRY_MINUTES} րոպե\n"
         f"ID՝ #{signal_id}\n\n"
-        f"⚠️ Սա DEMO ազդանշան է, ոչ ֆինանսական երաշխիք։"
+        "⚠️ DEMO վերլուծություն է, ոչ ֆինանսական երաշխիք։"
     )
 
+
+# ============================================================
+# RESULT CHECKING
+# ============================================================
 
 def check_results(raw):
     if raw is None or raw.empty:
         return
 
     with db_connect() as conn:
+
         pending = conn.execute(
             "SELECT * FROM signals WHERE status='PENDING'"
         ).fetchall()
 
         for sig in pending:
+
             created = pd.to_datetime(
                 sig["created_at"],
                 utc=True,
+            )
+
+            first_full_minute = (
+                created.floor("min")
+                + pd.Timedelta(minutes=1)
             )
 
             expiry = (
@@ -558,7 +642,7 @@ def check_results(raw):
             )
 
             candles = raw[
-                (raw.index > created)
+                (raw.index >= first_full_minute)
                 & (raw.index <= expiry)
             ]
 
@@ -568,11 +652,19 @@ def check_results(raw):
             for candle_time, candle in candles.iterrows():
 
                 if sig["direction"] == "BUY":
-                    hit_sl = float(candle.low) <= float(sig["sl"])
-                    hit_tp = float(candle.high) >= float(sig["tp"])
+                    hit_sl = (
+                        float(candle.low) <= float(sig["sl"])
+                    )
+                    hit_tp = (
+                        float(candle.high) >= float(sig["tp"])
+                    )
                 else:
-                    hit_sl = float(candle.high) >= float(sig["sl"])
-                    hit_tp = float(candle.low) <= float(sig["tp"])
+                    hit_sl = (
+                        float(candle.high) >= float(sig["sl"])
+                    )
+                    hit_tp = (
+                        float(candle.low) <= float(sig["tp"])
+                    )
 
                 if hit_sl and hit_tp:
                     result = "TIE"
@@ -636,8 +728,8 @@ def get_stats():
         ).fetchall()
 
     counts = {
-        row["status"]: row["n"]
-        for row in rows
+        r["status"]: r["n"]
+        for r in rows
     }
 
     wins = counts.get("WIN", 0)
@@ -645,34 +737,22 @@ def get_stats():
 
     decided = wins + losses
 
-    win_rate = (
+    rate = (
         wins / decided * 100
         if decided
-        else 0
+        else 0.0
     )
 
-    total_done = sum(
+    finished = sum(
         counts.get(x, 0)
-        for x in (
-            "WIN",
-            "LOSS",
-            "TIE",
-            "EXPIRED",
-        )
+        for x in ("WIN", "LOSS", "TIE", "EXPIRED")
     )
 
-    return (
-        counts,
-        wins,
-        losses,
-        decided,
-        win_rate,
-        total_done,
-    )
+    return counts, wins, losses, rate, finished
 
 
 # ============================================================
-# TELEGRAM HELPERS
+# TELEGRAM COMMANDS
 # ============================================================
 
 def remember_chat(message):
@@ -686,14 +766,14 @@ def cmd_start(message):
 
     bot.reply_to(
         message,
-        "Բարև։ GPT TRADER AI PRO V5.1-ը աշխատում է միայն DEMO ռեժիմով։\n\n"
-        "/price — ընթացիկ գին\n"
-        "/signal — ստանալ վերլուծություն\n"
-        "/status — բոտի վիճակ\n"
+        "Բարև։ GPT TRADER AI PRO V5.2 — միայն DEMO։\n\n"
+        "/price — գին\n"
+        "/signal — մեկ վերլուծություն\n"
+        "/status — վիճակ\n"
         "/stats — վիճակագրություն\n"
         "/history — վերջին ազդանշաններ\n"
-        "/resume — միացնել ավտոմատ ազդանշանները\n"
-        "/pause — անջատել ավտոմատ ազդանշանները",
+        "/resume — միացնել ավտոմատ DEMO ռեժիմը\n"
+        "/pause — անջատել ավտոմատը",
     )
 
 
@@ -701,12 +781,12 @@ def cmd_start(message):
 def cmd_price(message):
     remember_chat(message)
 
-    price = state.get("last_price")
+    price = state["last_price"]
 
     if price is None:
         bot.reply_to(
             message,
-            "Գինը դեռ հասանելի չէ։ API կարգավիճակ՝ "
+            "Գինը դեռ հասանելի չէ։ API՝ "
             + state["api_status"],
         )
     else:
@@ -727,12 +807,20 @@ def cmd_signal(message):
     if not signal:
         bot.reply_to(
             message,
-            "Այս պահին ուժեղ ազդանշան չկա կամ տվյալները բավարար չեն։\n"
-            "API՝ " + state["api_status"],
+            "Այս պահին բոլոր ֆիլտրերը չեն հաստատում ազդանշան։ "
+            "Փորձիր ավելի ուշ։",
         )
         return
 
     signal_id = create_signal(signal)
+
+    if signal_id is None:
+        bot.reply_to(
+            message,
+            "Նույն մոմի համար ազդանշան արդեն կա կամ նախորդը "
+            "դեռ սպասման մեջ է։ Սպասենք դրա ավարտին։",
+        )
+        return
 
     bot.reply_to(
         message,
@@ -758,7 +846,7 @@ def cmd_status(message):
 
     bot.reply_to(
         message,
-        "🤖 GPT TRADER AI PRO V5.1\n"
+        "🤖 GPT TRADER AI PRO V5.2\n"
         "Ռեժիմ՝ DEMO\n"
         f"Ավտոմատ՝ {auto}\n"
         f"Շուկա՝ {SYMBOL}\n"
@@ -772,32 +860,20 @@ def cmd_status(message):
 def cmd_stats(message):
     remember_chat(message)
 
-    (
-        counts,
-        wins,
-        losses,
-        decided,
-        rate,
-        done,
-    ) = get_stats()
-
-    pending = counts.get("PENDING", 0)
-    ties = counts.get("TIE", 0)
-    expired = counts.get("EXPIRED", 0)
+    counts, wins, losses, rate, finished = get_stats()
 
     bot.reply_to(
         message,
         "📈 GPT TRADER AI PRO — ՎԻՃԱԿԱԳՐՈՒԹՅՈՒՆ\n\n"
         f"WIN՝ {wins}\n"
         f"LOSS՝ {losses}\n"
-        f"TIE՝ {ties}\n"
-        f"EXPIRED՝ {expired}\n"
-        f"Ընդհանուր ավարտված՝ {done}\n"
-        f"Սպասվող՝ {pending}\n"
+        f"TIE՝ {counts.get('TIE', 0)}\n"
+        f"EXPIRED՝ {counts.get('EXPIRED', 0)}\n"
+        f"Ընդհանուր ավարտված՝ {finished}\n"
+        f"Սպասվող՝ {counts.get('PENDING', 0)}\n"
         f"WIN տոկոս՝ {rate:.1f}%\n"
         "Հաշվարկ՝ WIN / (WIN + LOSS)\n\n"
-        "⚠️ DEMO արդյունքներ են։ "
-        "TIE և EXPIRED դեպքերը win-rate-ում չեն հաշվվում։",
+        "⚠️ DEMO արդյունքներ են։",
     )
 
 
@@ -808,8 +884,7 @@ def cmd_history(message):
     with db_connect() as conn:
         rows = conn.execute(
             """
-            SELECT *
-            FROM signals
+            SELECT * FROM signals
             ORDER BY id DESC
             LIMIT 10
             """
@@ -824,10 +899,10 @@ def cmd_history(message):
 
     lines = ["🗂 Վերջին 10 ազդանշանները"]
 
-    for row in rows:
+    for r in rows:
         lines.append(
-            f"#{row['id']} {row['direction']} "
-            f"{row['entry']:.5f} — {row['status']}"
+            f"#{r['id']} {r['direction']} "
+            f"{float(r['entry']):.5f} — {r['status']}"
         )
 
     bot.reply_to(
@@ -844,7 +919,7 @@ def cmd_pause(message):
 
     bot.reply_to(
         message,
-        "⏸ Ավտոմատ ազդանշաններն անջատված են։",
+        "⏸ Ավտոմատ DEMO ազդանշաններն անջատված են։",
     )
 
 
@@ -872,29 +947,25 @@ def worker():
             if raw is not None:
                 check_results(raw)
 
-                if state["auto_enabled"]:
-                    now = time.time()
+                if (
+                    state["auto_enabled"]
+                    and time.time() - state["last_signal_at"]
+                    >= SIGNAL_COOLDOWN
+                ):
+                    signal = analyze_market(raw)
 
-                    if (
-                        now - state["last_signal_at"]
-                        >= SIGNAL_COOLDOWN
-                    ):
-                        signal = analyze_market(raw)
+                    if signal:
+                        signal_id = create_signal(signal)
 
-                        if signal:
-                            signal_id = create_signal(signal)
-
-                            state["last_signal_at"] = now
+                        if signal_id is not None:
+                            state["last_signal_at"] = time.time()
 
                             chat_id = state.get("chat_id")
 
                             if chat_id:
                                 bot.send_message(
                                     chat_id,
-                                    format_signal(
-                                        signal,
-                                        signal_id,
-                                    ),
+                                    format_signal(signal, signal_id),
                                 )
 
         except Exception:
@@ -904,7 +975,7 @@ def worker():
 
 
 # ============================================================
-# TELEGRAM POLLING — SINGLE INSTANCE
+# TELEGRAM POLLING
 # ============================================================
 
 def run_telegram_polling():
@@ -929,8 +1000,8 @@ def run_telegram_polling():
             ):
                 log.critical(
                     "Telegram 409 Conflict: another process "
-                    "is using this bot token. Stop duplicate "
-                    "Railway deployment/process."
+                    "is polling with this token. Stop duplicate "
+                    "Railway service/process."
                 )
 
                 raise SystemExit(1)
