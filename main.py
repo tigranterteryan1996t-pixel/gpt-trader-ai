@@ -12,18 +12,19 @@ import telebot
 
 
 # ==========================================
-# GPT TRADER AI PRO V5.2.3
+# GPT TRADER AI PRO V5.3
 # DEMO VERSION
 # ==========================================
 
 TOKEN = os.getenv("BOT_TOKEN")
 API_KEY = os.getenv("TWELVE_DATA_API_KEY")
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 SYMBOL = "EUR/USD"
 API_URL = "https://api.twelvedata.com/time_series"
 
 API_INTERVAL = 300
-API_OUTPUTSIZE = 300
+API_OUTPUTSIZE = 100
 API_CANDLE_INTERVAL = "5min"
 REQUEST_TIMEOUT = 20
 
@@ -31,6 +32,10 @@ SIGNAL_COOLDOWN = 300
 SIGNAL_EXPIRY_MINUTES = 15
 MAX_CANDLE_AGE_SECONDS = 720
 MIN_SCORE = 6
+
+DAILY_RESET_BUFFER_SECONDS = 90
+RATE_LIMIT_BACKOFF_SECONDS = 900
+MAX_BACKOFF_SECONDS = 3600
 
 DB_PATH = os.getenv("DB_PATH", "trader.db")
 
@@ -60,7 +65,6 @@ logger = logging.getLogger("GPT_TRADER_AI_PRO")
 bot = telebot.TeleBot(TOKEN, threaded=True)
 
 api_lock = threading.Lock()
-state_lock = threading.Lock()
 signal_lock = threading.Lock()
 
 market_data = None
@@ -120,28 +124,34 @@ def init_database():
 
     conn.commit()
     conn.close()
+
     logger.info("Database initialized")
 
 
 def save_setting(key, value):
     conn = get_connection()
+
     conn.execute("""
         INSERT INTO settings(key, value)
         VALUES (?, ?)
         ON CONFLICT(key)
         DO UPDATE SET value=excluded.value
     """, (key, str(value)))
+
     conn.commit()
     conn.close()
 
 
 def get_setting(key, default=None):
     conn = get_connection()
+
     row = conn.execute(
         "SELECT value FROM settings WHERE key=?",
         (key,)
     ).fetchone()
+
     conn.close()
+
     return row["value"] if row else default
 
 
@@ -155,6 +165,40 @@ def utc_now():
 
 def utc_string(value=None):
     return (value or utc_now()).isoformat()
+
+
+def seconds_until_utc_reset():
+    now = utc_now()
+
+    next_midnight = (
+        now.replace(
+            hour=0,
+            minute=0,
+            second=0,
+            microsecond=0
+        ) + timedelta(days=1)
+    )
+
+    return (
+        next_midnight - now
+    ).total_seconds() + DAILY_RESET_BUFFER_SECONDS
+
+
+# ==========================================
+# API ERROR HANDLING
+# ==========================================
+
+def pause_until_daily_reset():
+    global api_backoff_until
+
+    wait_seconds = seconds_until_utc_reset()
+
+    api_backoff_until = time.time() + wait_seconds
+
+    logger.error(
+        "Daily API quota may be exhausted. "
+        "Requests paused until next UTC day."
+    )
 
 
 # ==========================================
@@ -171,11 +215,12 @@ def fetch_candles(force=False):
     global last_market_update
 
     with api_lock:
+
         now = time.time()
 
         if now < api_backoff_until:
             logger.warning(
-                "API backoff: %s seconds",
+                "API paused for %s seconds",
                 int(api_backoff_until - now)
             )
             return market_data
@@ -204,32 +249,70 @@ def fetch_candles(force=False):
                 params=params,
                 timeout=REQUEST_TIMEOUT
             )
-            response.raise_for_status()
-            data = response.json()
 
-            if "values" not in data:
-                message = str(data.get("message", "Unknown API error"))
-                logger.error("Twelve Data error: %s", message)
+            if response.status_code == 429:
+
+                try:
+                    error_data = response.json()
+                    message = str(
+                        error_data.get("message", "")
+                    )
+                except ValueError:
+                    message = ""
 
                 lowered = message.lower()
 
                 if (
+                    "minute" in lowered
+                    or "per minute" in lowered
+                ):
+                    api_backoff_until = (
+                        time.time()
+                        + RATE_LIMIT_BACKOFF_SECONDS
+                    )
+
+                    logger.warning(
+                        "API minute limit reached. "
+                        "Pausing for 15 minutes."
+                    )
+                else:
+                    pause_until_daily_reset()
+
+                return market_data
+
+            response.raise_for_status()
+
+            data = response.json()
+
+            if "values" not in data:
+
+                message = str(
+                    data.get("message", "Unknown API error")
+                )
+
+                lowered = message.lower()
+
+                logger.error(
+                    "Twelve Data API error: %s",
+                    message[:200]
+                )
+
+                if (
                     "credit" in lowered
                     or "run out" in lowered
-                    or "api credits" in lowered
+                    or "daily" in lowered
+                    or "limit reached" in lowered
                 ):
-                    api_backoff_until = time.time() + 86400
-                    logger.error(
-                        "Daily API credits exhausted. "
-                        "Pausing API requests for 24 hours."
-                    )
+                    pause_until_daily_reset()
+
                 else:
                     api_backoff_until = (
                         time.time() + api_backoff_seconds
                     )
+
                     api_backoff_seconds = min(
                         api_backoff_seconds * 2,
-                        900
+                        MAX_BACKOFF_SECONDS
                     )
 
                 return market_data
@@ -263,10 +346,14 @@ def fetch_candles(force=False):
                 return market_data
 
             market_data = df
-            last_price = float(df["close"].iloc[-1])
-            last_market_update = utc_now()
 
+            last_price = float(
+                df["close"].iloc[-1]
+            )
+
+            last_market_update = utc_now()
             last_api_success = time.time()
+
             api_backoff_seconds = 120
             api_backoff_until = 0
 
@@ -278,24 +365,45 @@ def fetch_candles(force=False):
             return market_data
 
         except requests.RequestException as exc:
-            logger.error("API request failed: %s", exc)
-            api_backoff_until = time.time() + api_backoff_seconds
+
+            status = getattr(
+                getattr(exc, "response", None),
+                "status_code",
+                "unknown"
+            )
+
+            logger.error(
+                "API request failed. HTTP status: %s",
+                status
+            )
+
+            api_backoff_until = (
+                time.time() + api_backoff_seconds
+            )
+
             api_backoff_seconds = min(
                 api_backoff_seconds * 2,
-                900
+                MAX_BACKOFF_SECONDS
             )
+
             return market_data
 
         except Exception:
-            logger.exception("Unexpected market data error")
+            logger.exception(
+                "Unexpected market data error"
+            )
             return market_data
 
 
 def is_data_fresh():
+
     if market_data is None or last_market_update is None:
         return False
 
-    age = (utc_now() - last_market_update).total_seconds()
+    age = (
+        utc_now() - last_market_update
+    ).total_seconds()
+
     return age <= MAX_CANDLE_AGE_SECONDS
 
 
@@ -304,6 +412,7 @@ def is_data_fresh():
 # ==========================================
 
 def add_indicators(df):
+
     data = df.copy()
 
     data["ema9"] = data["close"].ewm(
@@ -336,12 +445,24 @@ def add_indicators(df):
         adjust=False
     ).mean()
 
-    rs = avg_gain / avg_loss.replace(0, 0.0000001)
-    data["rsi"] = 100 - (100 / (1 + rs))
+    rs = avg_gain / avg_loss.replace(
+        0,
+        0.0000001
+    )
+
+    data["rsi"] = 100 - (
+        100 / (1 + rs)
+    )
 
     high_low = data["high"] - data["low"]
-    high_close = (data["high"] - data["close"].shift()).abs()
-    low_close = (data["low"] - data["close"].shift()).abs()
+
+    high_close = (
+        data["high"] - data["close"].shift()
+    ).abs()
+
+    low_close = (
+        data["low"] - data["close"].shift()
+    ).abs()
 
     tr = pd.concat(
         [high_low, high_close, low_close],
@@ -361,6 +482,7 @@ def add_indicators(df):
     ).mean()
 
     data["macd"] = ema12 - ema26
+
     data["macd_signal"] = data["macd"].ewm(
         span=9,
         adjust=False
@@ -374,10 +496,12 @@ def add_indicators(df):
 # ==========================================
 
 def analyze_market():
+
     if market_data is None or not is_data_fresh():
         return None
 
     try:
+
         df = add_indicators(market_data)
 
         if len(df) < 5:
@@ -388,6 +512,7 @@ def analyze_market():
 
         buy_score = 0
         sell_score = 0
+
         reasons = []
 
         if current["ema9"] > current["ema21"]:
@@ -399,12 +524,14 @@ def analyze_market():
 
         if current["ema21"] > current["ema50"]:
             buy_score += 1
+
         elif current["ema21"] < current["ema50"]:
             sell_score += 1
 
         if 50 < current["rsi"] < 70:
             buy_score += 1
             reasons.append("RSI bullish")
+
         elif 30 < current["rsi"] < 50:
             sell_score += 1
             reasons.append("RSI bearish")
@@ -412,6 +539,7 @@ def analyze_market():
         if current["macd"] > current["macd_signal"]:
             buy_score += 2
             reasons.append("MACD bullish")
+
         else:
             sell_score += 2
             reasons.append("MACD bearish")
@@ -419,16 +547,25 @@ def analyze_market():
         if current["close"] > previous["high"]:
             buy_score += 1
             reasons.append("Price breakout")
+
         elif current["close"] < previous["low"]:
             sell_score += 1
             reasons.append("Price breakdown")
 
-        if buy_score >= MIN_SCORE and buy_score > sell_score:
+        if (
+            buy_score >= MIN_SCORE
+            and buy_score > sell_score
+        ):
             direction = "BUY"
             score = buy_score
-        elif sell_score >= MIN_SCORE and sell_score > buy_score:
+
+        elif (
+            sell_score >= MIN_SCORE
+            and sell_score > buy_score
+        ):
             direction = "SELL"
             score = sell_score
+
         else:
             return None
 
@@ -441,6 +578,7 @@ def analyze_market():
         if direction == "BUY":
             stop_loss = entry - (atr * 1.2)
             take_profit = entry + (atr * 1.8)
+
         else:
             stop_loss = entry + (atr * 1.2)
             take_profit = entry - (atr * 1.8)
@@ -466,13 +604,17 @@ def analyze_market():
 # ==========================================
 
 def has_pending_signal():
+
     conn = get_connection()
+
     row = conn.execute("""
         SELECT id FROM signals
         WHERE result='PENDING'
         LIMIT 1
     """).fetchone()
+
     conn.close()
+
     return row is not None
 
 
@@ -480,6 +622,7 @@ def create_signal(signal):
     global last_signal_time
 
     with signal_lock:
+
         now = time.time()
 
         if now - last_signal_time < SIGNAL_COOLDOWN:
@@ -500,6 +643,7 @@ def create_signal(signal):
             return None
 
         created = utc_now()
+
         expires = created + timedelta(
             minutes=SIGNAL_EXPIRY_MINUTES
         )
@@ -524,6 +668,7 @@ def create_signal(signal):
         ))
 
         signal_id = cur.lastrowid
+
         conn.commit()
         conn.close()
 
@@ -534,8 +679,9 @@ def create_signal(signal):
 
 
 def format_signal(signal):
+
     return (
-        "📊 GPT TRADER AI PRO V5.2.3 — DEMO\n\n"
+        "📊 GPT TRADER AI PRO V5.3 — DEMO\n\n"
         f"{'🟢' if signal['direction'] == 'BUY' else '🔴'} "
         f"{signal['direction']} | {signal['symbol']}\n"
         f"Մուտք՝ {signal['entry']:.5f}\n"
@@ -551,6 +697,7 @@ def format_signal(signal):
 
 
 def generate_signal():
+
     if not auto_mode:
         return None
 
@@ -570,11 +717,16 @@ def generate_signal():
 # ==========================================
 
 def check_results():
+
     if market_data is None or not is_data_fresh():
         return
 
     try:
-        current_price = float(market_data["close"].iloc[-1])
+
+        current_price = float(
+            market_data["close"].iloc[-1]
+        )
+
         now = utc_now()
 
         conn = get_connection()
@@ -585,35 +737,50 @@ def check_results():
         """).fetchall()
 
         for row in rows:
+
             direction = row["direction"]
+
             sl = float(row["stop_loss"])
             tp = float(row["take_profit"])
 
             result = None
 
             if direction == "BUY":
+
                 if current_price <= sl:
                     result = "LOSS"
+
                 elif current_price >= tp:
                     result = "WIN"
+
             else:
+
                 if current_price >= sl:
                     result = "LOSS"
+
                 elif current_price <= tp:
                     result = "WIN"
 
             if result is None:
-                expiry = datetime.fromisoformat(row["expires_at"])
+
+                expiry = datetime.fromisoformat(
+                    row["expires_at"]
+                )
 
                 if now >= expiry:
                     result = "EXPIRED"
 
             if result:
+
                 conn.execute("""
                     UPDATE signals
                     SET result=?, exit_price=?
                     WHERE id=?
-                """, (result, current_price, row["id"]))
+                """, (
+                    result,
+                    current_price,
+                    row["id"]
+                ))
 
                 logger.info(
                     "Signal %s completed: %s",
@@ -633,6 +800,7 @@ def check_results():
 # ==========================================
 
 def get_stats():
+
     conn = get_connection()
 
     rows = conn.execute("""
@@ -670,8 +838,9 @@ def get_stats():
 
 @bot.message_handler(commands=["start"])
 def start_command(message):
+
     text = (
-        "Բարի գալուստ GPT TRADER AI PRO V5.2.3\n\n"
+        "Բարի գալուստ GPT TRADER AI PRO V5.3\n\n"
         "📊 Զույգ՝ EUR/USD\n"
         "🧪 Ռեժիմ՝ DEMO\n\n"
         "Հրամաններ՝\n"
@@ -689,16 +858,19 @@ def start_command(message):
 
 @bot.message_handler(commands=["signal"])
 def signal_command(message):
+
     fetch_candles()
 
     if not is_data_fresh():
+
         bot.reply_to(
             message,
-            "⚠️ Շուկայի տվյալները դեռ հասանելի կամ թարմ չեն։"
+            "⚠️ Շուկայի տվյալները հասանելի կամ թարմ չեն։"
         )
         return
 
     if has_pending_signal():
+
         bot.reply_to(
             message,
             "⏳ Արդեն կա մեկ ակտիվ ազդանշան։"
@@ -708,6 +880,7 @@ def signal_command(message):
     analysis = analyze_market()
 
     if not analysis:
+
         bot.reply_to(
             message,
             "Այս պահին ուժեղ ազդանշան չկա։ Սպասում ենք։"
@@ -717,6 +890,7 @@ def signal_command(message):
     signal = create_signal(analysis)
 
     if not signal:
+
         bot.reply_to(
             message,
             "Նոր ազդանշան հնարավոր չէ ստեղծել։ "
@@ -724,20 +898,31 @@ def signal_command(message):
         )
         return
 
-    bot.reply_to(message, format_signal(signal))
+    bot.reply_to(
+        message,
+        format_signal(signal)
+    )
 
 
 @bot.message_handler(commands=["price"])
 def price_command(message):
+
     fetch_candles()
 
     if last_price is None:
-        bot.reply_to(message, "Գինը դեռ հասանելի չէ։")
+
+        bot.reply_to(
+            message,
+            "Գինը դեռ հասանելի չէ։"
+        )
         return
 
     updated = (
-        last_market_update.strftime("%Y-%m-%d %H:%M:%S UTC")
-        if last_market_update else "Unknown"
+        last_market_update.strftime(
+            "%Y-%m-%d %H:%M:%S UTC"
+        )
+        if last_market_update
+        else "Unknown"
     )
 
     bot.reply_to(
@@ -750,6 +935,7 @@ def price_command(message):
 
 @bot.message_handler(commands=["stats"])
 def stats_command(message):
+
     stats = get_stats()
 
     text = (
@@ -767,6 +953,7 @@ def stats_command(message):
 
 @bot.message_handler(commands=["status"])
 def status_command(message):
+
     api_status = (
         "OK"
         if last_api_success
@@ -780,6 +967,11 @@ def status_command(message):
         else "STALE / NO DATA"
     )
 
+    remaining = max(
+        0,
+        int(api_backoff_until - time.time())
+    )
+
     text = (
         "🤖 GPT TRADER AI PRO STATUS\n\n"
         f"API՝ {api_status}\n"
@@ -787,6 +979,7 @@ def status_command(message):
         f"Auto mode՝ {'ON' if auto_mode else 'OFF'}\n"
         f"Price՝ {last_price if last_price else 'N/A'}\n"
         f"API interval՝ {API_INTERVAL} seconds\n"
+        f"API pause remaining՝ {remaining} seconds\n"
         f"Symbol՝ {SYMBOL}"
     )
 
@@ -798,6 +991,7 @@ def auto_command(message):
     global auto_mode
 
     auto_mode = True
+
     bot.reply_to(
         message,
         "🟢 Ավտոմատ ազդանշանները միացված են։"
@@ -809,6 +1003,7 @@ def pause_command(message):
     global auto_mode
 
     auto_mode = False
+
     bot.reply_to(
         message,
         "⏸ Ավտոմատ ազդանշանները դադարեցված են։"
@@ -817,6 +1012,7 @@ def pause_command(message):
 
 @bot.message_handler(commands=["history"])
 def history_command(message):
+
     conn = get_connection()
 
     rows = conn.execute("""
@@ -829,18 +1025,28 @@ def history_command(message):
     conn.close()
 
     if not rows:
-        bot.reply_to(message, "Պատմությունը դեռ դատարկ է։")
+
+        bot.reply_to(
+            message,
+            "Պատմությունը դեռ դատարկ է։"
+        )
         return
 
-    lines = ["📚 Վերջին 10 ազդանշանները\n"]
+    lines = [
+        "📚 Վերջին 10 ազդանշանները\n"
+    ]
 
     for row in rows:
+
         lines.append(
             f"#{row['id']} | {row['direction']} | "
             f"{float(row['entry']):.5f} | {row['result']}"
         )
 
-    bot.reply_to(message, "\n".join(lines))
+    bot.reply_to(
+        message,
+        "\n".join(lines)
+    )
 
 
 # ==========================================
@@ -848,28 +1054,44 @@ def history_command(message):
 # ==========================================
 
 def market_worker():
+
     logger.info("Market worker started")
 
     while bot_running:
+
         try:
+
             fetch_candles()
             check_results()
 
             if auto_mode:
+
                 signal = generate_signal()
 
                 if signal:
+
                     text = format_signal(signal)
 
-                    try:
-                        bot.send_message(
-                            os.getenv("TELEGRAM_CHAT_ID"),
-                            text
-                        )
-                    except Exception as exc:
+                    if CHAT_ID:
+
+                        try:
+
+                            bot.send_message(
+                                CHAT_ID,
+                                text
+                            )
+
+                        except Exception as exc:
+
+                            logger.warning(
+                                "Automatic message failed: %s",
+                                type(exc).__name__
+                            )
+
+                    else:
+
                         logger.warning(
-                            "Automatic message not sent: %s",
-                            exc
+                            "TELEGRAM_CHAT_ID is not configured"
                         )
 
         except Exception:
@@ -883,13 +1105,24 @@ def market_worker():
 # ==========================================
 
 def main():
+
     global bot_running
 
     init_database()
 
-    logger.info("GPT TRADER AI PRO V5.2.3 starting")
-    logger.info("Symbol: %s", SYMBOL)
-    logger.info("API interval: %s seconds", API_INTERVAL)
+    logger.info(
+        "GPT TRADER AI PRO V5.3 starting"
+    )
+
+    logger.info(
+        "Symbol: %s",
+        SYMBOL
+    )
+
+    logger.info(
+        "API interval: %s seconds",
+        API_INTERVAL
+    )
 
     fetch_candles(force=True)
 
@@ -897,13 +1130,15 @@ def main():
         target=market_worker,
         daemon=True
     )
+
     worker.start()
 
-    logger.info("Market worker started")
     logger.info("Telegram polling started")
 
     while bot_running:
+
         try:
+
             bot.infinity_polling(
                 timeout=30,
                 long_polling_timeout=25,
@@ -911,23 +1146,33 @@ def main():
             )
 
         except KeyboardInterrupt:
+
             logger.info("Shutdown requested")
+
             bot_running = False
             break
 
         except Exception as exc:
+
             error_text = str(exc)
 
-            if "409" in error_text or "Conflict" in error_text:
+            if (
+                "409" in error_text
+                or "Conflict" in error_text
+            ):
+
                 logger.critical(
-                    "Telegram 409 Conflict: another process "
-                    "may be polling this bot token. "
-                    "Check for duplicate deployments."
+                    "Telegram 409 Conflict. "
+                    "Another process may be polling this token."
                 )
+
                 bot_running = False
                 break
 
-            logger.exception("Telegram polling error")
+            logger.exception(
+                "Telegram polling error"
+            )
+
             time.sleep(10)
 
 
