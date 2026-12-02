@@ -12,8 +12,9 @@ import pandas as pd
 import telebot
 from telebot.apihelper import ApiTelegramException
 
+
 # ============================================================
-# GPT TRADER AI PRO V5.2 — DEMO ONLY
+# GPT TRADER AI PRO V5.2.1 — DEMO ONLY
 # ============================================================
 
 TOKEN = os.getenv("BOT_TOKEN")
@@ -33,11 +34,13 @@ SIGNAL_EXPIRY_MINUTES = 15
 ATR_SL_MULTIPLIER = 1.5
 ATR_TP_MULTIPLIER = 2.0
 
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
     handlers=[logging.StreamHandler(sys.stdout)],
 )
+
 log = logging.getLogger("gpt-trader")
 
 if not TOKEN:
@@ -392,7 +395,8 @@ def add_indicators(df):
 
 def closed_resample(df, minutes):
     # Բաց 5 և 15 րոպեանոց մոմերը չենք օգտագործում։
-    current_bucket = utc_now().floor(
+    # pd.Timestamp-ի փոխարկումը ուղղում է datetime.floor() սխալը։
+    current_bucket = pd.Timestamp(utc_now()).floor(
         f"{minutes}min"
     )
 
@@ -464,7 +468,6 @@ def analyze_market(raw):
     score = 4
 
     if direction == "BUY":
-
         if a.ema9 > a.ema21 and a.close > a.ema21:
             score += 1
 
@@ -480,7 +483,6 @@ def analyze_market(raw):
         distance = float(a.close - a.ema21)
 
     else:
-
         if a.ema9 < a.ema21 and a.close < a.ema21:
             score += 1
 
@@ -597,7 +599,7 @@ def format_signal(signal, signal_id):
     )
 
     return (
-        "📊 GPT TRADER AI PRO V5.2 — DEMO\n\n"
+        "📊 GPT TRADER AI PRO V5.2.1 — DEMO\n\n"
         f"{side} | {SYMBOL}\n"
         f"Մուտք՝ {signal['entry']:.5f}\n"
         f"Stop Loss՝ {signal['sl']:.5f}\n"
@@ -619,13 +621,11 @@ def check_results(raw):
         return
 
     with db_connect() as conn:
-
         pending = conn.execute(
             "SELECT * FROM signals WHERE status='PENDING'"
         ).fetchall()
 
         for sig in pending:
-
             created = pd.to_datetime(
                 sig["created_at"],
                 utc=True,
@@ -650,7 +650,6 @@ def check_results(raw):
             result_time = None
 
             for candle_time, candle in candles.iterrows():
-
                 if sig["direction"] == "BUY":
                     hit_sl = (
                         float(candle.low) <= float(sig["sl"])
@@ -766,7 +765,7 @@ def cmd_start(message):
 
     bot.reply_to(
         message,
-        "Բարև։ GPT TRADER AI PRO V5.2 — միայն DEMO։\n\n"
+        "Բարև։ GPT TRADER AI PRO V5.2.1 — միայն DEMO։\n\n"
         "/price — գին\n"
         "/signal — մեկ վերլուծություն\n"
         "/status — վիճակ\n"
@@ -846,7 +845,7 @@ def cmd_status(message):
 
     bot.reply_to(
         message,
-        "🤖 GPT TRADER AI PRO V5.2\n"
+        "🤖 GPT TRADER AI PRO V5.2.1\n"
         "Ռեժիմ՝ DEMO\n"
         f"Ավտոմատ՝ {auto}\n"
         f"Շուկա՝ {SYMBOL}\n"
@@ -993,7 +992,6 @@ def run_telegram_polling():
             )
 
         except ApiTelegramException as exc:
-
             if (
                 getattr(exc, "error_code", None) == 409
                 or "409" in str(exc)
