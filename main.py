@@ -1,5 +1,6 @@
  
 import os
+import re
 import time
 import sqlite3
 import logging
@@ -12,7 +13,7 @@ import telebot
 
 
 # ==========================================
-# GPT TRADER AI PRO V5.3
+# GPT TRADER AI PRO V5.4
 # DEMO VERSION
 # ==========================================
 
@@ -681,7 +682,7 @@ def create_signal(signal):
 def format_signal(signal):
 
     return (
-        "📊 GPT TRADER AI PRO V5.3 — DEMO\n\n"
+        "📊 GPT TRADER AI PRO V5.4 — DEMO\n\n"
         f"{'🟢' if signal['direction'] == 'BUY' else '🔴'} "
         f"{signal['direction']} | {signal['symbol']}\n"
         f"Մուտք՝ {signal['entry']:.5f}\n"
@@ -840,7 +841,7 @@ def get_stats():
 def start_command(message):
 
     text = (
-        "Բարի գալուստ GPT TRADER AI PRO V5.3\n\n"
+        "Բարի գալուստ GPT TRADER AI PRO V5.4\n\n"
         "📊 Զույգ՝ EUR/USD\n"
         "🧪 Ռեժիմ՝ DEMO\n\n"
         "Հրամաններ՝\n"
@@ -1101,6 +1102,29 @@ def market_worker():
 
 
 # ==========================================
+# TELEGRAM ERROR SANITIZER
+# ==========================================
+
+def safe_telegram_error(exc):
+
+    error_text = str(exc)
+
+    if TOKEN:
+        error_text = error_text.replace(
+            TOKEN,
+            "[TOKEN REDACTED]"
+        )
+
+    error_text = re.sub(
+        r"(https?://api\.telegram\.org/bot)[^/\s]+",
+        r"\1[REDACTED]",
+        error_text
+    )
+
+    return error_text[:500]
+
+
+# ==========================================
 # MAIN
 # ==========================================
 
@@ -1110,19 +1134,9 @@ def main():
 
     init_database()
 
-    logger.info(
-        "GPT TRADER AI PRO V5.3 starting"
-    )
-
-    logger.info(
-        "Symbol: %s",
-        SYMBOL
-    )
-
-    logger.info(
-        "API interval: %s seconds",
-        API_INTERVAL
-    )
+    logger.info("GPT TRADER AI PRO V5.4 starting")
+    logger.info("Symbol: %s", SYMBOL)
+    logger.info("API interval: %s seconds", API_INTERVAL)
 
     fetch_candles(force=True)
 
@@ -1139,41 +1153,59 @@ def main():
 
         try:
 
-            bot.infinity_polling(
+            # Use polling() so polling exceptions can be
+            # caught and their safe details logged.
+            bot.polling(
+                non_stop=False,
                 timeout=30,
                 long_polling_timeout=25,
                 skip_pending=True
             )
 
+            if bot_running:
+                logger.warning(
+                    "Telegram polling stopped unexpectedly. "
+                    "Restarting in 5 seconds."
+                )
+                time.sleep(5)
+
         except KeyboardInterrupt:
 
             logger.info("Shutdown requested")
-
             bot_running = False
             break
 
         except Exception as exc:
 
-            error_text = str(exc)
+            error_text = safe_telegram_error(exc)
+            error_lower = error_text.lower()
+
+            logger.error(
+                "Telegram polling exception: %s | Details: %s",
+                type(exc).__name__,
+                error_text
+            )
 
             if (
-                "409" in error_text
-                or "Conflict" in error_text
+                "409" in error_lower
+                or "conflict" in error_lower
             ):
 
                 logger.critical(
-                    "Telegram 409 Conflict. "
-                    "Another process may be polling this token."
+                    "TELEGRAM 409 CONFLICT DETECTED. "
+                    "Polling stopped to prevent repeated conflicts."
                 )
 
                 bot_running = False
                 break
 
-            logger.exception(
-                "Telegram polling error"
+            logger.warning(
+                "Telegram polling retry in 10 seconds."
             )
 
             time.sleep(10)
+
+    logger.info("GPT TRADER AI PRO stopped")
 
 
 if __name__ == "__main__":
